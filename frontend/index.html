@@ -45,7 +45,7 @@
 
                 <div class="nav-pill nav-points-pill" id="navPointsPill" title="Your Safety Points Balance">
                     <i class="fa-solid fa-award"></i>
-                    <span id="navPointsCount">250</span> PTS
+                    <span id="navPointsCount">0</span> PTS
                 </div>
 
                 <div class="nav-pill nav-hazards-pill" id="navHazardsPill" title="Active Road Threats in Network">
@@ -552,41 +552,46 @@
                         <p>Earn Eco-Points for verified hazard reports. Redeem points for discounts at local cafés, fuel stations, and bike service centers.</p>
                     </div>
 
-                    <!-- User Profile Card -->
+                    <!-- User Profile Card (Personalized per Device) -->
                     <div class="user-rewards-card">
                         <div class="rewards-profile-top">
                             <div class="avatar-box">
                                 <i class="fa-solid fa-user-shield"></i>
                             </div>
                             <div class="profile-info">
-                                <h3>Alex Morgan</h3>
-                                <div class="rank-badge"><i class="fa-solid fa-shield"></i> Level 2: Road Sentinel</div>
+                                <div style="display: flex; align-items: center; gap: 6px;">
+                                    <h3 id="profileUserName">Road Guardian</h3>
+                                    <button type="button" id="editProfileNameBtn" class="btn-card-action" title="Set your display name" style="padding: 2px 7px; font-size: 0.7rem;">
+                                        <i class="fa-solid fa-pen"></i> Edit
+                                    </button>
+                                </div>
+                                <div class="rank-badge" id="profileRankBadge"><i class="fa-solid fa-shield"></i> Level 1: Road Scout</div>
                             </div>
                             <div class="points-badge-large">
-                                <span class="points-val" id="profilePointsVal">250</span>
+                                <span class="points-val" id="profilePointsVal">0</span>
                                 <span class="points-sub">Points Available</span>
                             </div>
                         </div>
 
                         <div class="profile-progress-bar">
-                            <div class="progress-fill" style="width: 65%;"></div>
+                            <div class="progress-fill" id="profileProgressFill" style="width: 0%;"></div>
                         </div>
                         <div class="progress-labels">
-                            <span>Level 2: 250 PTS</span>
-                            <span>Level 3 (City Guardian): 400 PTS</span>
+                            <span id="profileCurrentTierLabel">Level 1: 0 PTS</span>
+                            <span id="profileNextTierLabel">Level 2 (Road Sentinel): 150 PTS</span>
                         </div>
 
                         <div class="profile-impact-stats">
                             <div class="impact-stat">
-                                <span class="stat-number" id="statsReportCount">5</span>
+                                <span class="stat-number" id="statsReportCount">0</span>
                                 <span class="stat-name">Reports Filed</span>
                             </div>
                             <div class="impact-stat">
-                                <span class="stat-number" id="statsVerifiedCount">4</span>
+                                <span class="stat-number" id="statsVerifiedCount">0</span>
                                 <span class="stat-name">AI Verified</span>
                             </div>
                             <div class="impact-stat">
-                                <span class="stat-number">148+</span>
+                                <span class="stat-number" id="statsDriversProtected">0</span>
                                 <span class="stat-name">Drivers Protected</span>
                             </div>
                         </div>
@@ -660,11 +665,21 @@
                     <div class="pane-header">
                         <div class="header-badge"><i class="fa-solid fa-sliders"></i> System Preferences</div>
                         <h2>Application Settings</h2>
-                        <p>Customize your vehicle safety profile, audio alert behavior, map display, and Gemini API configuration.</p>
+                        <p>Customize your commuter profile, vehicle safety mode, audio alerts, and map display.</p>
                     </div>
 
                     <div class="settings-form">
-                        <!-- System Health & Diagnostics (Moved from Navbar) -->
+                        <!-- Commuter Profile Name -->
+                        <div class="settings-card">
+                            <h3><i class="fa-solid fa-user-shield"></i> Commuter Profile</h3>
+                            <p class="settings-sub">Your display name and points are saved locally on this device.</p>
+                            <div class="input-with-action" style="margin-top: 8px;">
+                                <input type="text" id="settingUserNameInput" placeholder="Enter your name (e.g. Soha)">
+                                <button type="button" id="saveUserNameBtn" class="btn btn-primary btn-sm">Save Name</button>
+                            </div>
+                        </div>
+
+                        <!-- System Health & Diagnostics -->
                         <div class="settings-card diagnostics-card">
                             <div class="diagnostics-header">
                                 <div>

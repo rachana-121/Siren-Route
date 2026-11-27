@@ -1,11 +1,14 @@
 /**
  * SirenRoute Main Application Coordinator
- * Manages tabs, user safety points & gamification, vehicle profile modes,
+ * Manages tabs, personalized user profile & points, vehicle profile modes,
  * radio voice alert toggles, settings sync, and geolocation.
  */
 const AppModule = (() => {
     let userLocation = null;
-    let points = parseInt(localStorage.getItem('sirenroute_points') || '250', 10);
+    let userName = localStorage.getItem('sirenroute_user_name') || 'Road Guardian';
+    let points = parseInt(localStorage.getItem('sirenroute_points') || '0', 10);
+    let myReportsCount = parseInt(localStorage.getItem('sirenroute_my_reports') || '0', 10);
+    let myVerifiedCount = parseInt(localStorage.getItem('sirenroute_my_verified') || '0', 10);
     let vehicleMode = localStorage.getItem('sirenroute_vehicle') || 'two_wheeler';
     let voiceAlertsEnabled = localStorage.getItem('sirenroute_voice_alerts') !== 'false';
     let alertDistance = parseInt(localStorage.getItem('sirenroute_alert_distance') || '150', 10);
@@ -19,6 +22,7 @@ const AppModule = (() => {
         bindGlobalEvents();
         bindSettingsEvents();
         updateVehicleUI();
+        updateProfileUI();
         updatePointsUI();
         updateAudioToggleUI();
 
@@ -155,9 +159,37 @@ const AppModule = (() => {
                 }, 'Click anywhere on the map to place your exact location pin');
             });
         }
+
+        // Edit Profile Name directly from Rewards Card
+        const editNameBtn = document.getElementById('editProfileNameBtn');
+        if (editNameBtn) {
+            editNameBtn.addEventListener('click', () => {
+                const entered = prompt('Enter your display name:', userName);
+                if (entered !== null && entered.trim()) {
+                    setUserName(entered.trim());
+                    showToast(`Display name updated to ${userName}`, 'success');
+                }
+            });
+        }
     }
 
     function bindSettingsEvents() {
+        // Save Display Name in Settings
+        const saveNameBtn = document.getElementById('saveUserNameBtn');
+        const nameInput = document.getElementById('settingUserNameInput');
+        if (saveNameBtn && nameInput) {
+            nameInput.value = userName;
+            saveNameBtn.addEventListener('click', () => {
+                const cleaned = nameInput.value.trim();
+                if (!cleaned) {
+                    showToast('Please enter a valid name', 'error');
+                    return;
+                }
+                setUserName(cleaned);
+                showToast(`Profile name saved as ${userName}`, 'success');
+            });
+        }
+
         // Vehicle Profile Selection
         const vehicleCards = document.querySelectorAll('.vehicle-card');
         vehicleCards.forEach(card => {
@@ -255,6 +287,21 @@ const AppModule = (() => {
         }
     }
 
+    function setUserName(newName) {
+        userName = newName.slice(0, 40);
+        localStorage.setItem('sirenroute_user_name', userName);
+        updateProfileUI();
+    }
+
+    function updateProfileUI() {
+        const nameEl = document.getElementById('profileUserName');
+        const settingInput = document.getElementById('settingUserNameInput');
+        if (nameEl) nameEl.textContent = userName;
+        if (settingInput && document.activeElement !== settingInput) {
+            settingInput.value = userName;
+        }
+    }
+
     function switchTab(tabId) {
         const tabBtn = document.querySelector(`[data-tab="${tabId}"]`);
         if (tabBtn) tabBtn.click();
@@ -308,6 +355,54 @@ const AppModule = (() => {
         const profilePoints = document.getElementById('profilePointsVal');
         if (navPoints) navPoints.textContent = points;
         if (profilePoints) profilePoints.textContent = points;
+
+        // Tier calculation based on personal earned points
+        let tierTitle = 'Level 1: Road Scout';
+        let currentFloor = 0;
+        let nextTarget = 150;
+        let nextLabel = 'Level 2 (Road Sentinel): 150 PTS';
+
+        if (points >= 400) {
+            tierTitle = 'Level 3: City Guardian';
+            currentFloor = 400;
+            nextTarget = 800;
+            nextLabel = 'Level 4 (Safety Legend): 800 PTS';
+        } else if (points >= 150) {
+            tierTitle = 'Level 2: Road Sentinel';
+            currentFloor = 150;
+            nextTarget = 400;
+            nextLabel = 'Level 3 (City Guardian): 400 PTS';
+        }
+
+        const rankBadge = document.getElementById('profileRankBadge');
+        if (rankBadge) {
+            rankBadge.innerHTML = `<i class="fa-solid fa-shield"></i> ${tierTitle}`;
+        }
+
+        const pct = Math.min(100, Math.max(5, Math.round(((points - currentFloor) / (nextTarget - currentFloor)) * 100)));
+        const fill = document.getElementById('profileProgressFill');
+        if (fill) fill.style.width = `${pct}%`;
+
+        const curLabel = document.getElementById('profileCurrentTierLabel');
+        const nxtLabel = document.getElementById('profileNextTierLabel');
+        if (curLabel) curLabel.textContent = `${tierTitle.split(':')[0]}: ${points} PTS`;
+        if (nxtLabel) nxtLabel.textContent = nextLabel;
+
+        // Personal impact counters
+        const repEl = document.getElementById('statsReportCount');
+        const verEl = document.getElementById('statsVerifiedCount');
+        const drvEl = document.getElementById('statsDriversProtected');
+        if (repEl) repEl.textContent = myReportsCount;
+        if (verEl) verEl.textContent = myVerifiedCount;
+        if (drvEl) drvEl.textContent = myVerifiedCount * 35;
+    }
+
+    function recordHazardUpload(isVerified = true) {
+        myReportsCount += 1;
+        if (isVerified) myVerifiedCount += 1;
+        localStorage.setItem('sirenroute_my_reports', myReportsCount);
+        localStorage.setItem('sirenroute_my_verified', myVerifiedCount);
+        updatePointsUI();
     }
 
     function addPoints(amount) {
@@ -566,6 +661,7 @@ const AppModule = (() => {
         getPoints: () => points,
         addPoints,
         deductPoints,
+        recordHazardUpload,
         getVehicleMode: () => vehicleMode,
         isVoiceAlertsEnabled: () => voiceAlertsEnabled,
         getAlertDistance: () => alertDistance
