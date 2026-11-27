@@ -1,7 +1,7 @@
 /**
  * SirenRoute Routes Module
  * Handles hazard-aware route calculation using OSRM, multi-route alternatives comparison,
- * real live GPS turn-by-turn navigation, Google Maps handoff, and radio-style voice alerts.
+ * real live GPS turn-by-turn navigation, Google Maps safe-route handoff, and radio-style voice alerts.
  */
 const RoutesModule = (() => {
     let candidateRoutes = [];
@@ -239,16 +239,32 @@ const RoutesModule = (() => {
     }
 
     function openInGoogleMaps() {
-        if (!lastEndCoords) {
+        const activeRoute = candidateRoutes[selectedRouteIndex];
+        if (!lastEndCoords || !activeRoute) {
             AppModule.showToast('Calculate a route first to open in Google Maps', 'error');
             return;
         }
+
         const origin = lastStartCoords ? `${lastStartCoords.lat},${lastStartCoords.lon}` : '';
         const dest = `${lastEndCoords.lat},${lastEndCoords.lon}`;
         const mode = (typeof AppModule !== 'undefined' && AppModule.getVehicleMode && AppModule.getVehicleMode() === 'two_wheeler')
             ? 'two-wheeler'
             : 'driving';
-        const url = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(dest)}&travelmode=${encodeURIComponent(mode)}&dir_action=navigate`;
+
+        // Pass 3 waypoints along SirenRoute's chosen safe route so Google Maps follows the same path
+        const coords = (activeRoute.geometry && activeRoute.geometry.coordinates) ? activeRoute.geometry.coordinates : [];
+        let waypointsParam = '';
+        if (coords.length > 10) {
+            const idxs = [
+                Math.floor(coords.length * 0.25),
+                Math.floor(coords.length * 0.50),
+                Math.floor(coords.length * 0.75)
+            ];
+            const pts = idxs.map(i => `${coords[i][1].toFixed(5)},${coords[i][0].toFixed(5)}`);
+            waypointsParam = `&waypoints=${encodeURIComponent(pts.join('|'))}`;
+        }
+
+        const url = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(dest)}${waypointsParam}&travelmode=${encodeURIComponent(mode)}&dir_action=navigate`;
         window.open(url, '_blank', 'noopener');
     }
 
@@ -731,7 +747,6 @@ const RoutesModule = (() => {
                     ? Math.round(pos.coords.speed * 3.6)
                     : 0;
 
-                // Snap current index to the closest point on the route
                 let closestIdx = navCurrentCoordIdx;
                 let minDist = Infinity;
                 for (let i = 0; i < navRouteCoords.length; i++) {
@@ -749,7 +764,6 @@ const RoutesModule = (() => {
                 MapModule.showNavVehicle(lat, lon, iconClass, heading);
                 MapModule.panTo(lat, lon);
 
-                // Check if arrived within 35 meters of destination
                 const dest = navRouteCoords[navRouteCoords.length - 1];
                 const distToDest = haversineDistanceMeters(lat, lon, dest[1], dest[0]);
                 if (distToDest <= 35) {
@@ -958,7 +972,6 @@ const RoutesModule = (() => {
                 if (turnInstEl) turnInstEl.textContent = activeManeuver.instruction;
                 if (turnIconEl) turnIconEl.className = `fa-solid ${activeManeuver.icon}`;
 
-                // Speak upcoming turn instruction when within 120m
                 const speakKey = `m_${navActiveManeuverIdx}`;
                 if (distM <= 120 && !spokenManeuverSet.has(speakKey)) {
                     spokenManeuverSet.add(speakKey);
