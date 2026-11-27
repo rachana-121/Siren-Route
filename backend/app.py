@@ -38,6 +38,10 @@ DB_PATH = os.path.join(DATA_DIR, "sirenroute.db")
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 MAX_CONTENT_LENGTH = 10 * 1024 * 1024
 
+# Admin usernames allowed to manage/delete all hazards
+_env_admins = os.getenv("ADMIN_USERNAMES", "admin,rachana,soha")
+ADMIN_USERNAMES = {u.strip().lower() for u in _env_admins.split(",") if u.strip()}
+
 MAX_CAPTURE_AGE_SECONDS = 10 * 60
 MAX_CAPTURE_FUTURE_SKEW_SECONDS = 90
 MAX_CAPTURE_ACCURACY_METERS = 500.0
@@ -92,7 +96,6 @@ def parse_captured_at(value):
         return None
 
 def get_authenticated_user(conn=None):
-    """Read Bearer token from Authorization header and return the matching user row (or None)."""
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         return None
@@ -110,6 +113,11 @@ def get_authenticated_user(conn=None):
         conn.close()
     return row
 
+def is_admin_user(user_row):
+    if not user_row:
+        return False
+    return (user_row["username"] or "").strip().lower() in ADMIN_USERNAMES
+
 def serialize_user(row):
     return {
         "id": row["id"],
@@ -117,79 +125,14 @@ def serialize_user(row):
         "display_name": row["display_name"],
         "points": int(row["points"] or 0),
         "reports_filed": int(row["reports_filed"] or 0),
-        "reports_verified": int(row["reports_verified"] or 0)
+        "reports_verified": int(row["reports_verified"] or 0),
+        "is_admin": is_admin_user(row)
     }
-
-def validate_live_capture(form, file_bytes, hazard_row):
-    if (form.get("capture_source") or "").strip() != "live_camera":
-        return "Only photographs taken live with the GPS camera are accepted. Gallery uploads are not allowed.", None
-
-    try:
-        cap_lat = float(form.get("latitude"))
-        cap_lon = float(form.get("longitude"))
-        cap_acc = float(form.get("accuracy"))
-    except (TypeError, ValueError):
-        return "GPS location (latitude, longitude, accuracy) is required with the photograph.", None
-
-    if not (-90.0 <= cap_lat <= 90.0) or not (-180.0 <= cap_lon <= 180.0):
-        return "Photograph GPS coordinates are out of range.", None
-
-    if cap_acc < 0 or cap_acc > MAX_CAPTURE_ACCURACY_METERS:
-        return f"GPS accuracy is too low (±{round(cap_acc)} m). Wait for a better GPS fix and retake the photograph.", None
-
-    captured_at = parse_captured_at(form.get("captured_at"))
-    if captured_at is None:
-        return "A valid capture time is required with the photograph.", None
-
-    now_utc = datetime.now(timezone.utc)
-    age_seconds = (now_utc - captured_at).total_seconds()
-    if age_seconds < -MAX_CAPTURE_FUTURE_SKEW_SECONDS:
-        return "Photograph capture time is in the future. Check your device clock.", None
-    if age_seconds > MAX_CAPTURE_AGE_SECONDS:
-        return "This photograph is too old. Please take a fresh photograph with the GPS camera.", None
-
-    dist = haversine_distance_meters(cap_lat, cap_lon, float(hazard_row["latitude"]), float(hazard_row["longitude"]))
-    if dist > CAPTURE_COORD_TOLERANCE_METERS:
-        return "Photograph location does not match the reported hazard location.", None
-
-    try:
-        img = Image.open(BytesIO(file_bytes))
-        img.verify()
-        img = Image.open(BytesIO(file_bytes))
-    except Exception:
-        return "Invalid or corrupted image file.", None
-
-    if (img.format or "").upper() != "JPEG":
-        return "Live camera photographs must be JPEG images.", None
-
-    width, height = img.size
-    if min(width, height) < MIN_CAPTURE_IMAGE_SIDE:
-        return "Photograph resolution is too low.", None
-
-    try:
-        exif = img.getexif()
-        if any(tag in exif for tag in GALLERY_EXIF_TAGS):
-            return ("This looks like a photo from your gallery or camera app. "
-                    "Please take the photograph live inside SirenRoute."), None
-    except Exception:
-        pass
-
-    details = {
-        "latitude": cap_lat,
-        "longitude": cap_lon,
-        "accuracy": cap_acc,
-        "captured_at": captured_at.isoformat(),
-        "place_name": (form.get("place_name") or "").strip()[:300],
-        "width": width,
-        "height": height
-    }
-    return None, details
 
 def init_db():
     conn = get_db()
     cursor = conn.cursor()
 
-    # Users Table (Real Accounts & Server-Side Points)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -204,7 +147,6 @@ def init_db():
         )
     """)
 
-    # Hazards Table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS hazards (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -229,7 +171,6 @@ def init_db():
         )
     """)
 
-    # Rewards & Coupons Catalog Table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS rewards (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -583,7 +524,6 @@ def submit_verified_report():
         points_earned, image_hash, user["id"], user["display_name"]
     ))
 
-    # Strictly award points ONLY on the server when AI verifies the upload
     cursor.execute("""
         UPDATE users
         SET points = points + ?,
@@ -642,7 +582,7 @@ def home():
     if "application/json" in accept and "text/html" not in accept:
         return jsonify({
             "name": "SirenRoute API",
-            "version": "2.4.0",
+            "version": "2.5.0",
             "status": "running"
         })
     index_file = os.path.join(FRONTEND_DIR, "index.html")
@@ -809,13 +749,23 @@ def vote_hazard(hazard_id):
 @app.route("/hazards/<int:hazard_id>/resolve", methods=["POST"])
 def resolve_hazard(hazard_id):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE hazards SET resolved = 1 WHERE id = ?", (hazard_id,))
+    user = get_authenticated_user(conn)
+    if not user:
+        conn.close()
+        return jsonify({"error": "Please log in to mark hazards as resolved."}), 401
 
-    if cursor.rowcount == 0:
+    cursor = conn.cursor()
+    cursor.execute("SELECT user_id FROM hazards WHERE id = ?", (hazard_id,))
+    row = cursor.fetchone()
+    if row is None:
         conn.close()
         return jsonify({"error": "Hazard not found"}), 404
 
+    if not is_admin_user(user) and row["user_id"] != user["id"]:
+        conn.close()
+        return jsonify({"error": "Only the uploader or an admin can mark this hazard as resolved."}), 403
+
+    cursor.execute("UPDATE hazards SET resolved = 1 WHERE id = ?", (hazard_id,))
     conn.commit()
     cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
     updated = format_hazard(cursor.fetchone())
@@ -826,13 +776,23 @@ def resolve_hazard(hazard_id):
 @app.route("/hazards/<int:hazard_id>", methods=["DELETE"])
 def delete_hazard(hazard_id):
     conn = get_db()
+    user = get_authenticated_user(conn)
+    if not user:
+        conn.close()
+        return jsonify({"error": "Please log in to delete a hazard report."}), 401
+
     cursor = conn.cursor()
-    cursor.execute("SELECT image_filename FROM hazards WHERE id = ?", (hazard_id,))
+    cursor.execute("SELECT image_filename, user_id FROM hazards WHERE id = ?", (hazard_id,))
     row = cursor.fetchone()
 
     if row is None:
         conn.close()
         return jsonify({"error": "Hazard not found"}), 404
+
+    # Strict ownership check: only the uploader or a saved admin user can delete
+    if not is_admin_user(user) and row["user_id"] != user["id"]:
+        conn.close()
+        return jsonify({"error": "Permission denied: you can only delete hazards that you uploaded."}), 403
 
     if row["image_filename"]:
         img_path = os.path.join(app.config["UPLOAD_FOLDER"], row["image_filename"])

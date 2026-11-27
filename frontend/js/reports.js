@@ -585,8 +585,7 @@ const ReportsModule = (() => {
 
         const token = AppModule.getAuthToken();
         if (!token) {
-            AppModule.showToast('Please log in or create an account in the Rewards tab first.', 'error');
-            AppModule.switchTab('rewardsTab');
+            AppModule.showToast('Please log in first.', 'error');
             return;
         }
 
@@ -638,13 +637,12 @@ const ReportsModule = (() => {
             const result = await response.json();
             if (!response.ok) throw new Error(result.error || 'Submission failed');
 
-            // Sync user profile & points directly from the server
             if (result.user) {
                 AppModule.setCurrentUser(result.user);
             }
 
             const isVerified = result.status === 'verified';
-            const badgeColor = isVerified ? '#10b981' : (result.status === 'rejected' ? '#ef4444' : '#f59e0b');
+            const badgeColor = isVerified ? '#059669' : (result.status === 'rejected' ? '#dc2626' : '#d97706');
             const confidencePct = result.confidence !== undefined ? `${Math.round(result.confidence * 100)}%` : 'N/A';
 
             aiBody.innerHTML = `
@@ -668,15 +666,21 @@ const ReportsModule = (() => {
             setCameraStatus('Camera not started.', 'neutral');
 
             await loadHazards();
-            MapModule.flyTo(parseFloat(lat), parseFloat(lon), 15);
         } catch (err) {
             console.error('Report submission error:', err);
-            aiBody.innerHTML = `<span style="color: #ef4444;">Error: ${escapeHtml(err.message)}</span>`;
+            aiBody.innerHTML = `<span style="color: #dc2626;">Error: ${escapeHtml(err.message)}</span>`;
             AppModule.showToast(err.message, 'error');
         } finally {
             submitBtn.disabled = false;
             submitBtn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Submit & Verify Hazard (+50 PTS)';
         }
+    }
+
+    function zoomToHazard(lat, lon) {
+        AppModule.switchTab('routesTab');
+        setTimeout(() => {
+            MapModule.flyTo(lat, lon, 16);
+        }, 280);
     }
 
     function renderHazardsFeed() {
@@ -686,6 +690,7 @@ const ReportsModule = (() => {
         const statusVal = document.getElementById('statusFilter')?.value || 'all';
         const severityVal = document.getElementById('severityFilter')?.value || 'all';
         const searchQuery = (document.getElementById('hazardSearchInput')?.value || '').trim().toLowerCase();
+        const currentUser = AppModule.getCurrentUser();
 
         const filtered = allHazards.filter(h => {
             if (statusVal !== 'all' && h.status !== statusVal) return false;
@@ -701,7 +706,7 @@ const ReportsModule = (() => {
 
         if (filtered.length === 0) {
             container.innerHTML = `
-                <div style="text-align:center; padding: 30px; color: var(--text-muted);">
+                <div style="text-align:center; padding: 30px; color: var(--text-muted); grid-column: 1 / -1;">
                     <i class="fa-solid fa-shield-check" style="font-size: 2rem; margin-bottom: 8px; display: block;"></i>
                     No hazard reports match your current filters.
                 </div>
@@ -713,9 +718,14 @@ const ReportsModule = (() => {
             const typeLabel = (h.hazard_type || 'hazard').replace('_', ' ').toUpperCase();
             const statusClass = h.status || 'pending';
             const sevClass = h.severity || 'medium';
-            const resolvedStyle = h.resolved ? 'opacity: 0.6; border-style: dashed;' : '';
+            const resolvedStyle = h.resolved ? 'opacity: 0.65; border-style: dashed;' : '';
             const resolvedBadge = h.resolved ? '<span class="badge verified">REPAIRED</span>' : '';
             const reporterLabel = h.reporter_name ? ` • by ${escapeHtml(h.reporter_name)}` : '';
+
+            // Only the uploader or a saved admin can resolve or delete this hazard
+            const canManage = Boolean(
+                currentUser && (currentUser.is_admin || (h.user_id && h.user_id === currentUser.id))
+            );
 
             return `
                 <div class="hazard-card" style="${resolvedStyle}">
@@ -732,19 +742,20 @@ const ReportsModule = (() => {
                     <div class="hazard-card-footer">
                         <span>${h.latitude.toFixed(4)}, ${h.longitude.toFixed(4)}${reporterLabel}</span>
                         <div class="hazard-actions">
-                            <button class="btn-card-action" onclick="MapModule.flyTo(${h.latitude}, ${h.longitude}, 16)" title="Zoom to location">
+                            <button class="btn-card-action" onclick="ReportsModule.zoomToHazard(${h.latitude}, ${h.longitude})" title="View on map">
                                 <i class="fa-solid fa-location-crosshairs"></i>
                             </button>
                             <button class="btn-card-action" onclick="ReportsModule.upvoteHazard(${h.id})" title="Confirm hazard exists">
                                 <i class="fa-solid fa-thumbs-up"></i> ${h.upvotes || 0}
                             </button>
-                            ${!h.resolved ? `
+                            ${canManage && !h.resolved ? `
                             <button class="btn-card-action" onclick="ReportsModule.resolveHazard(${h.id})" title="Mark as Repaired / Cleared">
                                 <i class="fa-solid fa-check-double"></i>
                             </button>` : ''}
-                            <button class="btn-card-action btn-del" onclick="ReportsModule.deleteHazard(${h.id})" title="Delete report">
+                            ${canManage ? `
+                            <button class="btn-card-action btn-del" onclick="ReportsModule.deleteHazard(${h.id})" title="Delete your report">
                                 <i class="fa-solid fa-trash"></i>
-                            </button>
+                            </button>` : ''}
                         </div>
                     </div>
                 </div>
@@ -839,9 +850,7 @@ const ReportsModule = (() => {
                 body: JSON.stringify({ points_cost: coupon.pointsCost })
             });
             const data = await res.json();
-            if (!res.ok) {
-                throw new Error(data.error || 'Could not redeem coupon');
-            }
+            if (!res.ok) throw new Error(data.error || 'Could not redeem coupon');
 
             if (data.user) {
                 AppModule.setCurrentUser(data.user);
@@ -872,27 +881,35 @@ const ReportsModule = (() => {
     }
 
     async function resolveHazard(id) {
+        const token = AppModule.getAuthToken();
         try {
-            const res = await fetch(`${API_BASE}/hazards/${id}/resolve`, { method: 'POST' });
-            if (res.ok) {
-                AppModule.showToast('Hazard marked as repaired', 'success');
-                loadHazards();
-            }
+            const res = await fetch(`${API_BASE}/hazards/${id}/resolve`, {
+                method: 'POST',
+                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Could not mark as repaired');
+            AppModule.showToast('Hazard marked as repaired', 'success');
+            loadHazards();
         } catch (err) {
-            console.error(err);
+            AppModule.showToast(err.message, 'error');
         }
     }
 
     async function deleteHazard(id) {
         if (!confirm('Remove this hazard report from the active database?')) return;
+        const token = AppModule.getAuthToken();
         try {
-            const res = await fetch(`${API_BASE}/hazards/${id}`, { method: 'DELETE' });
-            if (res.ok) {
-                AppModule.showToast('Report removed', 'info');
-                loadHazards();
-            }
+            const res = await fetch(`${API_BASE}/hazards/${id}`, {
+                method: 'DELETE',
+                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Permission denied');
+            AppModule.showToast('Report removed', 'info');
+            loadHazards();
         } catch (err) {
-            console.error(err);
+            AppModule.showToast(err.message, 'error');
         }
     }
 
@@ -946,6 +963,7 @@ const ReportsModule = (() => {
         init,
         loadHazards,
         getHazards: () => allHazards,
+        zoomToHazard,
         upvoteHazard,
         resolveHazard,
         deleteHazard,
