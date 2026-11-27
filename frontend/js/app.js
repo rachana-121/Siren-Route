@@ -1,7 +1,7 @@
 /**
  * SirenRoute Main Application Coordinator
  * Manages authentication, server-synced user profile & points, tabs,
- * vehicle profile modes, radio voice alert toggles, settings, and geolocation.
+ * conditional map visibility, vehicle profile modes, voice alerts, and geolocation.
  */
 const AppModule = (() => {
     const API_BASE = window.location.origin.startsWith('http')
@@ -35,6 +35,9 @@ const AppModule = (() => {
         updateAudioToggleUI();
         renderAuthUI();
 
+        // Show map initially since Navigate (routesTab) is the active tab
+        updateMapVisibility('routesTab');
+
         fetchCurrentUser();
         checkBackendHealth();
         requestUserLocation();
@@ -44,6 +47,22 @@ const AppModule = (() => {
             checkBackendHealth();
             ReportsModule.loadHazards();
         }, 45000);
+    }
+
+    function updateMapVisibility(tabId) {
+        const mainContainer = document.querySelector('.main-container');
+        if (!mainContainer) return;
+
+        if (tabId === 'routesTab') {
+            mainContainer.classList.add('show-map');
+            setTimeout(() => {
+                if (typeof MapModule !== 'undefined' && MapModule.invalidateSize) {
+                    MapModule.invalidateSize();
+                }
+            }, 260);
+        } else {
+            mainContainer.classList.remove('show-map');
+        }
     }
 
     function bindAuthEvents() {
@@ -271,6 +290,9 @@ const AppModule = (() => {
                 const targetPane = document.getElementById(targetTabId);
                 if (targetPane) targetPane.classList.add('active');
 
+                // Show map only when on Navigate tab
+                updateMapVisibility(targetTabId);
+
                 if (targetTabId !== 'routesTab' && typeof RoutesModule !== 'undefined' && RoutesModule.stopLiveNavigation) {
                     RoutesModule.stopLiveNavigation(true);
                 }
@@ -282,8 +304,6 @@ const AppModule = (() => {
                 if (targetTabId === 'rewardsTab') {
                     fetchCurrentUser();
                 }
-
-                MapModule.invalidateSize();
             });
         });
 
@@ -554,10 +574,10 @@ const AppModule = (() => {
         if (diagBackendStatus) {
             if (isOnline) {
                 diagBackendStatus.innerHTML = '<span class="status-indicator"></span> Online';
-                diagBackendStatus.style.color = '#10b981';
+                diagBackendStatus.style.color = '#059669';
             } else {
                 diagBackendStatus.innerHTML = '<span class="status-indicator" style="background:#ef4444;box-shadow:none;"></span> Disconnected';
-                diagBackendStatus.style.color = '#ef4444';
+                diagBackendStatus.style.color = '#dc2626';
             }
         }
 
@@ -610,9 +630,9 @@ const AppModule = (() => {
             }
 
             if (isGps) {
-                updateLocationBanner('High-Precision GPS Locked', `Accurate within ~${Math.round(accuracy)}m (Satellite)`, 'fa-satellite', '#10b981');
+                updateLocationBanner('High-Precision GPS Locked', `Accurate within ~${Math.round(accuracy)}m (Satellite)`, 'fa-satellite', '#059669');
             } else {
-                updateLocationBanner(`Network Location: ${label}`, 'Approximate area. Click Enable GPS or drag pin to adjust.', 'fa-satellite-dish', '#38bdf8');
+                updateLocationBanner(`Network Location: ${label}`, 'Approximate area. Click Enable GPS or drag pin to adjust.', 'fa-satellite-dish', '#0284c7');
             }
 
             if (panTo) {
@@ -669,12 +689,12 @@ const AppModule = (() => {
             startInput.dataset.lon = lon;
         }
 
-        updateLocationBanner('Manual Location Pinned', `Exact pin set on road: ${lat.toFixed(4)}, ${lon.toFixed(4)}`, 'fa-location-dot', '#06b6d4');
+        updateLocationBanner('Manual Location Pinned', `Exact pin set on road: ${lat.toFixed(4)}, ${lon.toFixed(4)}`, 'fa-location-dot', '#0284c7');
         MapModule.flyTo(lat, lon, 15);
         showToast(`Position pinned at ${lat.toFixed(4)}, ${lon.toFixed(4)}`, 'success');
     }
 
-    function updateLocationBanner(title, sub, iconClass = 'fa-satellite', color = '#38bdf8') {
+    function updateLocationBanner(title, sub, iconClass = 'fa-satellite', color = '#0284c7') {
         const titleEl = document.getElementById('locStatusTitle');
         const subEl = document.getElementById('locStatusSub');
         const iconEl = document.getElementById('locStatusIcon');
@@ -743,7 +763,7 @@ const AppModule = (() => {
         getCurrentUser: () => currentUser,
         setCurrentUser,
         getPoints: () => (currentUser ? Number(currentUser.points || 0) : 0),
-        addPoints: () => {}, // Disabled locally: points are only awarded by the server on verified uploads
+        addPoints: () => {},
         deductPoints: () => {},
         getUserLocation,
         getUserCoords,
