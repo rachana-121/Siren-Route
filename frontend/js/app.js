@@ -49,6 +49,11 @@ const AppModule = (() => {
                 const targetPane = document.getElementById(targetTabId);
                 if (targetPane) targetPane.classList.add('active');
 
+                // Close live navigation HUD when switching away from Navigate tab
+                if (targetTabId !== 'routesTab' && typeof RoutesModule !== 'undefined' && RoutesModule.stopLiveNavigation) {
+                    RoutesModule.stopLiveNavigation(true);
+                }
+
                 // If opening civic tab, refresh civic stats
                 if (targetTabId === 'civicTab') {
                     ReportsModule.loadHazards();

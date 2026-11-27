@@ -64,7 +64,7 @@ const RoutesModule = (() => {
         if (toggleSimBtn) toggleSimBtn.addEventListener('click', toggleDriveSimulation);
 
         const exitNavBtn = document.getElementById('exitNavBtn');
-        if (exitNavBtn) exitNavBtn.addEventListener('click', stopLiveNavigation);
+        if (exitNavBtn) exitNavBtn.addEventListener('click', () => stopLiveNavigation(false));
 
         const voiceMuteBtn = document.getElementById('navVoiceMuteBtn');
         if (voiceMuteBtn) voiceMuteBtn.addEventListener('click', toggleVoiceMute);
@@ -442,6 +442,7 @@ const RoutesModule = (() => {
     }
 
     function clearRoute() {
+        stopLiveNavigation(true);
         candidateRoutes = [];
         selectedRouteIndex = 0;
         MapModule.clearRoute();
@@ -769,10 +770,15 @@ const RoutesModule = (() => {
         alertedHazardSet = new Set();
         simSpeedKmh = 38 + Math.floor(Math.random() * 8);
 
-        // Show HUD Overlay
+        // Collapse mobile sidebar so map and navigation HUD are unobstructed
+        const sidebar = document.getElementById('sidebar');
+        if (sidebar) sidebar.classList.remove('open');
+
+        // Show HUD Overlay in ready state (tap "Drive" to run demo simulation)
         const hud = document.getElementById('liveNavHud');
         if (hud) hud.style.display = 'flex';
 
+        updateSimButtonUI(false);
         updateVoiceMuteUI();
 
         // Place Vehicle Marker at Origin
@@ -787,16 +793,14 @@ const RoutesModule = (() => {
         updateNavHud(startPoint[1], startPoint[0]);
 
         // Spoken Announcement
-        playRadioAlert('SirenRoute Navigation started. Scanning corridor for real-time road hazards.');
+        playRadioAlert('SirenRoute Navigation ready. Tap Drive to simulate route.');
 
-        // Start drive simulation automatically for immediate responsiveness
-        startDriveSimulation();
-
-        AppModule.showToast('Live Turn-by-Turn Navigation Started 🏎️', 'success');
+        AppModule.showToast('Navigation ready — tap Drive to simulate or End to exit', 'success');
     }
 
-    function stopLiveNavigation() {
+    function stopLiveNavigation(silent = false) {
         pauseDriveSimulation();
+        if (!isLiveNavActive) return;
         isLiveNavActive = false;
 
         const hud = document.getElementById('liveNavHud');
@@ -811,7 +815,9 @@ const RoutesModule = (() => {
             MapModule.fitRouteBounds(navRouteCoords);
         }
 
-        AppModule.showToast('Live navigation ended', 'info');
+        if (!silent) {
+            AppModule.showToast('Live navigation ended', 'info');
+        }
     }
 
     function toggleDriveSimulation() {
