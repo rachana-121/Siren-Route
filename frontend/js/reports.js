@@ -690,7 +690,6 @@ const ReportsModule = (() => {
         const statusVal = document.getElementById('statusFilter')?.value || 'all';
         const severityVal = document.getElementById('severityFilter')?.value || 'all';
         const searchQuery = (document.getElementById('hazardSearchInput')?.value || '').trim().toLowerCase();
-        const currentUser = AppModule.getCurrentUser();
 
         const filtered = allHazards.filter(h => {
             if (statusVal !== 'all' && h.status !== statusVal) return false;
@@ -722,11 +721,6 @@ const ReportsModule = (() => {
             const resolvedBadge = h.resolved ? '<span class="badge verified">REPAIRED</span>' : '';
             const reporterLabel = h.reporter_name ? ` • by ${escapeHtml(h.reporter_name)}` : '';
 
-            // Only the uploader or a saved admin can resolve or delete this hazard
-            const canManage = Boolean(
-                currentUser && (currentUser.is_admin || (h.user_id && h.user_id === currentUser.id))
-            );
-
             return `
                 <div class="hazard-card" style="${resolvedStyle}">
                     <div class="hazard-card-top">
@@ -748,14 +742,13 @@ const ReportsModule = (() => {
                             <button class="btn-card-action" onclick="ReportsModule.upvoteHazard(${h.id})" title="Confirm hazard exists">
                                 <i class="fa-solid fa-thumbs-up"></i> ${h.upvotes || 0}
                             </button>
-                            ${canManage && !h.resolved ? `
+                            ${!h.resolved ? `
                             <button class="btn-card-action" onclick="ReportsModule.resolveHazard(${h.id})" title="Mark as Repaired / Cleared">
                                 <i class="fa-solid fa-check-double"></i>
                             </button>` : ''}
-                            ${canManage ? `
-                            <button class="btn-card-action btn-del" onclick="ReportsModule.deleteHazard(${h.id})" title="Delete your report">
+                            <button class="btn-card-action btn-del" onclick="ReportsModule.deleteHazard(${h.id})" title="Delete report">
                                 <i class="fa-solid fa-trash"></i>
-                            </button>` : ''}
+                            </button>
                         </div>
                     </div>
                 </div>
@@ -881,6 +874,17 @@ const ReportsModule = (() => {
     }
 
     async function resolveHazard(id) {
+        const currentUser = AppModule.getCurrentUser();
+        const hazard = allHazards.find(h => h.id === id);
+        const canManage = Boolean(
+            currentUser && (currentUser.is_admin || (hazard && hazard.user_id && hazard.user_id === currentUser.id))
+        );
+
+        if (!canManage) {
+            AppModule.showToast('Not allowed to modify this hazard', 'error');
+            return;
+        }
+
         const token = AppModule.getAuthToken();
         try {
             const res = await fetch(`${API_BASE}/hazards/${id}/resolve`, {
@@ -888,7 +892,7 @@ const ReportsModule = (() => {
                 headers: token ? { 'Authorization': `Bearer ${token}` } : {}
             });
             const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Could not mark as repaired');
+            if (!res.ok) throw new Error(data.error || 'Not allowed to modify this hazard');
             AppModule.showToast('Hazard marked as repaired', 'success');
             loadHazards();
         } catch (err) {
@@ -897,7 +901,19 @@ const ReportsModule = (() => {
     }
 
     async function deleteHazard(id) {
+        const currentUser = AppModule.getCurrentUser();
+        const hazard = allHazards.find(h => h.id === id);
+        const canDelete = Boolean(
+            currentUser && (currentUser.is_admin || (hazard && hazard.user_id && hazard.user_id === currentUser.id))
+        );
+
+        if (!canDelete) {
+            AppModule.showToast('Not allowed to delete', 'error');
+            return;
+        }
+
         if (!confirm('Remove this hazard report from the active database?')) return;
+
         const token = AppModule.getAuthToken();
         try {
             const res = await fetch(`${API_BASE}/hazards/${id}`, {
@@ -905,7 +921,7 @@ const ReportsModule = (() => {
                 headers: token ? { 'Authorization': `Bearer ${token}` } : {}
             });
             const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Permission denied');
+            if (!res.ok) throw new Error(data.error || 'Not allowed to delete');
             AppModule.showToast('Report removed', 'info');
             loadHazards();
         } catch (err) {

@@ -1,23 +1,27 @@
 /**
  * SirenRoute Routes Module
  * Handles hazard-aware route calculation using OSRM, multi-route alternatives comparison,
- * dynamic threat risk scoring, and radio-style audio/voice hazard alerts.
+ * real live GPS turn-by-turn navigation, Google Maps handoff, and radio-style voice alerts.
  */
 const RoutesModule = (() => {
     let candidateRoutes = [];
     let selectedRouteIndex = 0;
+    let lastStartCoords = null;
+    let lastEndCoords = null;
     let audioContext = null;
 
     // Live Turn-by-Turn Navigation Engine State
     let isLiveNavActive = false;
     let isDriveSimulating = false;
     let driveInterval = null;
+    let navGpsWatchId = null;
     let navRouteCoords = [];
     let navCurrentCoordIdx = 0;
     let navManeuvers = [];
     let navActiveManeuverIdx = 0;
     let navVoiceMuted = false;
     let alertedHazardSet = new Set();
+    let spokenManeuverSet = new Set();
     let simSpeedKmh = 42;
 
     function init() {
@@ -69,7 +73,7 @@ const RoutesModule = (() => {
         const voiceMuteBtn = document.getElementById('navVoiceMuteBtn');
         if (voiceMuteBtn) voiceMuteBtn.addEventListener('click', toggleVoiceMute);
 
-        // Location Autocomplete Search Suggestions with Clear Buttons & Keyboard Nav
+        // Location Autocomplete Search Suggestions
         setupAutocomplete(
             document.getElementById('routeStart'),
             document.getElementById('startSuggestions'),
@@ -137,7 +141,6 @@ const RoutesModule = (() => {
             });
         }
 
-        // Audio Alert Test Trigger
         const testAudioBtn = document.getElementById('testAudioAlertBtn');
         if (testAudioBtn) {
             testAudioBtn.addEventListener('click', playDemoVoiceAlert);
@@ -173,6 +176,8 @@ const RoutesModule = (() => {
                 throw new Error('Could not resolve start or destination coordinates');
             }
 
+            lastStartCoords = startCoords;
+            lastEndCoords = endCoords;
             await planHazardAwareRoutes(startCoords, endCoords);
         } catch (err) {
             console.error('Routing error:', err);
@@ -184,7 +189,6 @@ const RoutesModule = (() => {
     }
 
     async function planHazardAwareRoutes(start, end) {
-        // Query OSRM public driving API with alternatives
         const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${start.lon},${start.lat};${end.lon},${end.lat}?overview=full&geometries=geojson&steps=true&alternatives=true`;
 
         const res = await fetch(osrmUrl);
@@ -198,11 +202,8 @@ const RoutesModule = (() => {
         const activeHazards = ReportsModule.getHazards().filter(h => h.status !== 'rejected' && !h.resolved);
         const alertBufferMeters = AppModule.getAlertDistance();
 
-        // Evaluate all candidate routes
         candidateRoutes = data.routes.map((route, idx) => {
             const hazardsOnPath = checkHazardsAlongRoute(route.geometry.coordinates, activeHazards, alertBufferMeters);
-            
-            // Score penalty: High = 30, Medium = 15, Low = 5
             const penalty = hazardsOnPath.reduce((acc, h) => {
                 const s = (h.severity || 'medium').toLowerCase();
                 if (s === 'high') return acc + 30;
@@ -225,21 +226,45 @@ const RoutesModule = (() => {
             };
         });
 
-        // Determine Best Recommendation
         determineBestRecommendation();
-
-        // Render Alternatives UI
         renderRouteAlternatives();
-
-        // Select the recommended route by default
         selectRoute(selectedRouteIndex);
 
-        // Play automated radio alert if the selected route has critical hazards
         const activeRoute = candidateRoutes[selectedRouteIndex];
         if (activeRoute && activeRoute.hazardsOnPath.length > 0) {
             const worstHazard = activeRoute.hazardsOnPath[0];
             const alertText = `SirenRoute Alert: ${worstHazard.severity} risk ${worstHazard.hazard_type.replace('_', ' ')} detected ahead. Caution advised.`;
             playRadioAlert(alertText);
+        }
+    }
+
+    function openInGoogleMaps() {
+        if (!lastEndCoords) {
+            AppModule.showToast('Calculate a route first to open in Google Maps', 'error');
+            return;
+        }
+        const origin = lastStartCoords ? `${lastStartCoords.lat},${lastStartCoords.lon}` : '';
+        const dest = `${lastEndCoords.lat},${lastEndCoords.lon}`;
+        const mode = (typeof AppModule !== 'undefined' && AppModule.getVehicleMode && AppModule.getVehicleMode() === 'two_wheeler')
+            ? 'two-wheeler'
+            : 'driving';
+        const url = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(dest)}&travelmode=${encodeURIComponent(mode)}&dir_action=navigate`;
+        window.open(url, '_blank', 'noopener');
+    }
+
+    function ensureGoogleMapsButton() {
+        const wrapper = document.querySelector('.start-nav-wrapper');
+        if (!wrapper) return;
+        let gmapsBtn = document.getElementById('openGoogleMapsBtn');
+        if (!gmapsBtn) {
+            gmapsBtn = document.createElement('button');
+            gmapsBtn.type = 'button';
+            gmapsBtn.id = 'openGoogleMapsBtn';
+            gmapsBtn.className = 'btn btn-primary btn-block';
+            gmapsBtn.style.marginTop = '8px';
+            gmapsBtn.innerHTML = '<i class="fa-solid fa-map-location-dot"></i> Open Live Navigation in Google Maps';
+            gmapsBtn.addEventListener('click', openInGoogleMaps);
+            wrapper.appendChild(gmapsBtn);
         }
     }
 
@@ -268,11 +293,8 @@ const RoutesModule = (() => {
             selectedRouteIndex = 0;
             return;
         }
-
         const r1 = candidateRoutes[0];
         const r2 = candidateRoutes[1];
-
-        // If Route 1 has severe hazards and Route 2 has fewer/none, recommend Route 2
         if (r1.hazardsOnPath.length > r2.hazardsOnPath.length) {
             selectedRouteIndex = 1;
         } else if (r1.safetyScore >= r2.safetyScore) {
@@ -291,6 +313,8 @@ const RoutesModule = (() => {
         const recDesc = document.getElementById('recDescription');
 
         if (!grid || !resultsCard) return;
+
+        ensureGoogleMapsButton();
 
         grid.innerHTML = candidateRoutes.slice(0, 2).map((r, i) => {
             const isRec = (i === selectedRouteIndex);
@@ -314,7 +338,6 @@ const RoutesModule = (() => {
             `;
         }).join('');
 
-        // Recommendation Text
         const chosen = candidateRoutes[selectedRouteIndex];
         if (recBanner && recTitle && recDesc) {
             if (candidateRoutes.length > 1 && selectedRouteIndex === 1 && candidateRoutes[0].hazardsOnPath.length > 0) {
@@ -338,7 +361,6 @@ const RoutesModule = (() => {
         if (!candidateRoutes[index]) return;
         selectedRouteIndex = index;
 
-        // Highlight selected alternative card
         const cards = document.querySelectorAll('.route-alt-card');
         cards.forEach((c, idx) => {
             if (idx === index) c.classList.add('selected');
@@ -347,7 +369,6 @@ const RoutesModule = (() => {
 
         const active = candidateRoutes[index];
 
-        // Update overall badge
         const badge = document.getElementById('routeSafetyBadge');
         if (badge) {
             if (active.isSafe) {
@@ -362,7 +383,6 @@ const RoutesModule = (() => {
             }
         }
 
-        // Render threats list
         const listEl = document.getElementById('routeHazardsList');
         if (listEl) {
             if (active.hazardsOnPath.length > 0) {
@@ -381,7 +401,6 @@ const RoutesModule = (() => {
             }
         }
 
-        // Draw on map
         MapModule.drawRoute(active.geometry.coordinates, !active.isSafe);
     }
 
@@ -390,13 +409,11 @@ const RoutesModule = (() => {
         if (navVoiceMuted) return;
         if (typeof AppModule !== 'undefined' && !AppModule.isVoiceAlertsEnabled()) return;
 
-        // 1. Play Dual Chime via Web Audio API
         playSirenChime();
 
-        // 2. Speak Spoken Announcement via Web Speech API
         setTimeout(() => {
             if ('speechSynthesis' in window) {
-                window.speechSynthesis.cancel(); // Stop any pending speech
+                window.speechSynthesis.cancel();
                 const utterance = new SpeechSynthesisUtterance(textToSpeak);
                 utterance.rate = 1.05;
                 utterance.pitch = 1.0;
@@ -416,23 +433,17 @@ const RoutesModule = (() => {
 
             const osc = audioContext.createOscillator();
             const gain = audioContext.createGain();
-
             osc.type = 'sine';
-            // Dual chime: 520 Hz -> 880 Hz
             osc.frequency.setValueAtTime(520, audioContext.currentTime);
             osc.frequency.exponentialRampToValueAtTime(880, audioContext.currentTime + 0.15);
-
             gain.gain.setValueAtTime(0.2, audioContext.currentTime);
             gain.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.35);
 
             osc.connect(gain);
             gain.connect(audioContext.destination);
-
             osc.start();
             osc.stop(audioContext.currentTime + 0.35);
-        } catch (e) {
-            console.warn('Audio chime note:', e);
-        }
+        } catch (e) {}
     }
 
     function playDemoVoiceAlert() {
@@ -445,6 +456,8 @@ const RoutesModule = (() => {
         stopLiveNavigation(true);
         candidateRoutes = [];
         selectedRouteIndex = 0;
+        lastStartCoords = null;
+        lastEndCoords = null;
         MapModule.clearRoute();
         const resultsCard = document.getElementById('routeResults');
         const clearBtn = document.getElementById('clearRouteBtn');
@@ -486,7 +499,6 @@ const RoutesModule = (() => {
             };
         }
 
-        // Check if user entered or selected Current Location
         if (/current location|my location|here/i.test(inputStr)) {
             const coords = (typeof AppModule !== 'undefined' && AppModule.getUserCoords) ? AppModule.getUserCoords() : null;
             if (coords) return { lat: coords.lat, lon: coords.lon || coords.lng };
@@ -515,16 +527,9 @@ const RoutesModule = (() => {
 
     function formatDistance(meters) {
         if (meters === null || meters === undefined || isNaN(meters)) return '';
-        if (meters < 1000) {
-            return `${Math.round(meters)} m`;
-        }
+        if (meters < 1000) return `${Math.round(meters)} m`;
         const km = meters / 1000;
-        if (km < 10) {
-            return `${km.toFixed(1)} km`;
-        }
-        if (km < 100) {
-            return `${km.toFixed(0)} km`;
-        }
+        if (km < 10) return `${km.toFixed(1)} km`;
         return `${Math.round(km)} km`;
     }
 
@@ -552,9 +557,7 @@ const RoutesModule = (() => {
             });
         }
 
-        input.addEventListener('focus', () => {
-            updateClearBtnVisibility();
-        });
+        input.addEventListener('focus', updateClearBtnVisibility);
 
         input.addEventListener('input', () => {
             updateClearBtnVisibility();
@@ -578,13 +581,11 @@ const RoutesModule = (() => {
                 abortCtrl = new AbortController();
 
                 try {
-                    // 1. Fetch user's reference coordinates for distance & proximity biasing
                     const refCoords = (typeof AppModule !== 'undefined' && AppModule.getUserCoords)
                         ? AppModule.getUserCoords()
                         : (MapModule.getCenter ? MapModule.getCenter() : { lat: 12.9716, lng: 77.5946 });
 
                     const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=10&lat=${refCoords.lat}&lon=${refCoords.lon}`;
-                    
                     let items = [];
                     try {
                         const res = await fetch(photonUrl, { signal: abortCtrl.signal });
@@ -598,57 +599,24 @@ const RoutesModule = (() => {
                                 const lon = f.geometry.coordinates[0];
                                 const distMeters = haversineDistanceMeters(refCoords.lat, refCoords.lon, lat, lon);
                                 return {
-                                    name: name,
+                                    name,
                                     subtitle: details || 'Landmark / City Area',
-                                    lat: lat,
-                                    lon: lon,
-                                    distMeters: distMeters,
+                                    lat,
+                                    lon,
+                                    distMeters,
                                     distFormatted: formatDistance(distMeters)
                                 };
                             });
                         }
-                    } catch (e) {
-                        if (e.name !== 'AbortError') console.warn('Photon query note:', e);
-                    }
-
-                    // Fallback to Nominatim if Photon returns nothing
-                    if (items.length === 0) {
-                        try {
-                            const nomUrl = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}&limit=8&lat=${refCoords.lat}&lon=${refCoords.lon}`;
-                            const res = await fetch(nomUrl, { 
-                                headers: { 'Accept': 'application/json' },
-                                signal: abortCtrl.signal 
-                            });
-                            if (res.ok) {
-                                const data = await res.json();
-                                items = data.map(d => {
-                                    const lat = parseFloat(d.lat);
-                                    const lon = parseFloat(d.lon);
-                                    const distMeters = haversineDistanceMeters(refCoords.lat, refCoords.lon, lat, lon);
-                                    return {
-                                        name: d.display_name.split(',')[0],
-                                        subtitle: d.display_name.split(',').slice(1, 4).join(','),
-                                        lat: lat,
-                                        lon: lon,
-                                        distMeters: distMeters,
-                                        distFormatted: formatDistance(distMeters)
-                                    };
-                                });
-                            }
-                        } catch (e) {
-                            if (e.name !== 'AbortError') console.warn('Nominatim fallback note:', e);
-                        }
-                    }
+                    } catch (e) {}
 
                     if (items.length === 0) {
                         dropdown.style.display = 'none';
                         return;
                     }
 
-                    // 2. Correlate first to places near user by sorting by proximity
                     items.sort((a, b) => a.distMeters - b.distMeters);
 
-                    // 3. Render items with Google Maps-style right-aligned distance badge
                     dropdown.innerHTML = items.map((item, idx) => `
                         <div class="autocomplete-item" data-idx="${idx}">
                             <div class="autocomplete-item-left">
@@ -659,7 +627,7 @@ const RoutesModule = (() => {
                                 </div>
                             </div>
                             ${item.distFormatted ? `
-                                <div class="autocomplete-distance" title="${item.distFormatted} from your position">
+                                <div class="autocomplete-distance">
                                     <i class="fa-solid fa-arrow-turn-up"></i>
                                     <span>${item.distFormatted}</span>
                                 </div>
@@ -685,59 +653,10 @@ const RoutesModule = (() => {
                         });
                     });
                 } catch (err) {
-                    if (err.name !== 'AbortError') dropdown.style.display = 'none';
+                    dropdown.style.display = 'none';
                 }
             }, 180);
         });
-
-        // Keyboard Navigation (ArrowDown, ArrowUp, Enter, Escape)
-        input.addEventListener('keydown', (e) => {
-            const items = dropdown.querySelectorAll('.autocomplete-item');
-            if (dropdown.style.display === 'block' && items.length > 0) {
-                if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    activeIdx = (activeIdx + 1) % items.length;
-                    highlightItem(items, activeIdx);
-                } else if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    activeIdx = (activeIdx - 1 + items.length) % items.length;
-                    highlightItem(items, activeIdx);
-                } else if (e.key === 'Enter') {
-                    if (activeIdx >= 0 && items[activeIdx]) {
-                        e.preventDefault();
-                        items[activeIdx].click();
-                        checkAutoSubmit();
-                    } else if (items.length > 0) {
-                        e.preventDefault();
-                        items[0].click();
-                        checkAutoSubmit();
-                    }
-                } else if (e.key === 'Escape') {
-                    dropdown.style.display = 'none';
-                }
-            } else if (e.key === 'Escape') {
-                dropdown.style.display = 'none';
-            }
-        });
-
-        function highlightItem(items, idx) {
-            items.forEach((item, i) => {
-                if (i === idx) {
-                    item.classList.add('active');
-                    item.scrollIntoView({ block: 'nearest' });
-                } else {
-                    item.classList.remove('active');
-                }
-            });
-        }
-
-        function checkAutoSubmit() {
-            const startVal = document.getElementById('routeStart').value.trim();
-            const endVal = document.getElementById('routeEnd').value.trim();
-            if (startVal && endVal) {
-                setTimeout(() => triggerRouteCalculation(), 120);
-            }
-        }
 
         document.addEventListener('click', (e) => {
             if (!input.contains(e.target) && !dropdown.contains(e.target)) {
@@ -747,7 +666,7 @@ const RoutesModule = (() => {
     }
 
     // ==========================================
-    // LIVE TURN-BY-TURN NAVIGATION ENGINE
+    // REAL LIVE GPS TURN-BY-TURN NAVIGATION
     // ==========================================
 
     function startLiveNavigation() {
@@ -768,20 +687,17 @@ const RoutesModule = (() => {
         navManeuvers = parseRouteManeuvers(activeRoute);
         navActiveManeuverIdx = 0;
         alertedHazardSet = new Set();
-        simSpeedKmh = 38 + Math.floor(Math.random() * 8);
+        spokenManeuverSet = new Set();
 
-        // Collapse mobile sidebar so map and navigation HUD are unobstructed
         const sidebar = document.getElementById('sidebar');
         if (sidebar) sidebar.classList.remove('open');
 
-        // Show HUD Overlay in ready state (tap "Drive" to run demo simulation)
         const hud = document.getElementById('liveNavHud');
         if (hud) hud.style.display = 'flex';
 
         updateSimButtonUI(false);
         updateVoiceMuteUI();
 
-        // Place Vehicle Marker at Origin
         const startPoint = navRouteCoords[0];
         const mode = (typeof AppModule !== 'undefined' && AppModule.getVehicleMode) ? AppModule.getVehicleMode() : 'two_wheeler';
         const iconClass = mode === 'two_wheeler' ? 'fa-motorcycle' : (mode === 'car' ? 'fa-car-side' : 'fa-truck-fast');
@@ -789,17 +705,100 @@ const RoutesModule = (() => {
         MapModule.showNavVehicle(startPoint[1], startPoint[0], iconClass, 0);
         MapModule.panTo(startPoint[1], startPoint[0], 17);
 
-        // Initial HUD Display
-        updateNavHud(startPoint[1], startPoint[0]);
+        updateNavHud(startPoint[1], startPoint[0], 0);
+        startRealGpsNavigation();
 
-        // Spoken Announcement
-        playRadioAlert('SirenRoute Navigation ready. Tap Drive to simulate route.');
+        const firstInstruction = navManeuvers[0] ? navManeuvers[0].instruction : 'Proceed along the highlighted route';
+        playRadioAlert(`Live GPS navigation started. ${firstInstruction}`);
+        AppModule.showToast('Live GPS navigation active — moves with your real location!', 'success');
+    }
 
-        AppModule.showToast('Navigation ready — tap Drive to simulate or End to exit', 'success');
+    function startRealGpsNavigation() {
+        stopRealGpsNavigation();
+        if (!navigator.geolocation) {
+            AppModule.showToast('GPS not supported on this browser. Tap Demo to simulate.', 'info');
+            return;
+        }
+
+        navGpsWatchId = navigator.geolocation.watchPosition(
+            (pos) => {
+                if (!isLiveNavActive || isDriveSimulating) return;
+
+                const lat = pos.coords.latitude;
+                const lon = pos.coords.longitude;
+                const heading = (pos.coords.heading !== null && !isNaN(pos.coords.heading)) ? pos.coords.heading : 0;
+                const speedKmh = (pos.coords.speed !== null && !isNaN(pos.coords.speed) && pos.coords.speed >= 0)
+                    ? Math.round(pos.coords.speed * 3.6)
+                    : 0;
+
+                // Snap current index to the closest point on the route
+                let closestIdx = navCurrentCoordIdx;
+                let minDist = Infinity;
+                for (let i = 0; i < navRouteCoords.length; i++) {
+                    const d = haversineDistanceMeters(lat, lon, navRouteCoords[i][1], navRouteCoords[i][0]);
+                    if (d < minDist) {
+                        minDist = d;
+                        closestIdx = i;
+                    }
+                }
+                navCurrentCoordIdx = closestIdx;
+
+                const mode = (typeof AppModule !== 'undefined' && AppModule.getVehicleMode) ? AppModule.getVehicleMode() : 'two_wheeler';
+                const iconClass = mode === 'two_wheeler' ? 'fa-motorcycle' : (mode === 'car' ? 'fa-car-side' : 'fa-truck-fast');
+
+                MapModule.showNavVehicle(lat, lon, iconClass, heading);
+                MapModule.panTo(lat, lon);
+
+                // Check if arrived within 35 meters of destination
+                const dest = navRouteCoords[navRouteCoords.length - 1];
+                const distToDest = haversineDistanceMeters(lat, lon, dest[1], dest[0]);
+                if (distToDest <= 35) {
+                    handleArrival();
+                    return;
+                }
+
+                updateNavHud(lat, lon, speedKmh);
+                checkHazardRadarProximity(lat, lon);
+            },
+            (err) => {
+                console.warn('Live GPS watch error:', err.message);
+            },
+            { enableHighAccuracy: true, maximumAge: 1000, timeout: 15000 }
+        );
+    }
+
+    function stopRealGpsNavigation() {
+        if (navGpsWatchId !== null && navigator.geolocation) {
+            navigator.geolocation.clearWatch(navGpsWatchId);
+            navGpsWatchId = null;
+        }
+    }
+
+    function handleArrival() {
+        pauseDriveSimulation();
+        stopRealGpsNavigation();
+
+        const turnDist = document.getElementById('navTurnDistance');
+        const turnInst = document.getElementById('navTurnInstruction');
+        const turnIcon = document.getElementById('navManeuverIcon');
+        const etaTime = document.getElementById('navEtaTime');
+        const remDist = document.getElementById('navRemainingDist');
+        const speedDisp = document.getElementById('navSpeedDisplay');
+
+        if (turnDist) turnDist.textContent = 'Arrived';
+        if (turnInst) turnInst.textContent = 'You have reached your destination!';
+        if (turnIcon) turnIcon.className = 'fa-solid fa-flag-checkered';
+        if (etaTime) etaTime.textContent = '0 min';
+        if (remDist) remDist.textContent = '0 m';
+        if (speedDisp) speedDisp.textContent = '0 km/h';
+
+        playRadioAlert('You have arrived at your destination.');
+        AppModule.showToast('Destination reached safely!', 'success');
     }
 
     function stopLiveNavigation(silent = false) {
         pauseDriveSimulation();
+        stopRealGpsNavigation();
         if (!isLiveNavActive) return;
         isLiveNavActive = false;
 
@@ -823,10 +822,12 @@ const RoutesModule = (() => {
     function toggleDriveSimulation() {
         if (isDriveSimulating) {
             pauseDriveSimulation();
-            AppModule.showToast('Drive simulation paused', 'info');
+            startRealGpsNavigation();
+            AppModule.showToast('Switched back to Real Live GPS tracking', 'info');
         } else {
+            stopRealGpsNavigation();
             startDriveSimulation();
-            AppModule.showToast('Drive simulation running', 'info');
+            AppModule.showToast('Demo simulation running', 'info');
         }
     }
 
@@ -856,11 +857,11 @@ const RoutesModule = (() => {
         if (icon && text) {
             if (isPlaying) {
                 icon.className = 'fa-solid fa-pause';
-                text.textContent = 'Pause';
+                text.textContent = 'Live GPS';
                 if (btn) btn.classList.add('active');
             } else {
                 icon.className = 'fa-solid fa-play';
-                text.textContent = 'Drive';
+                text.textContent = 'Demo';
                 if (btn) btn.classList.remove('active');
             }
         }
@@ -882,35 +883,13 @@ const RoutesModule = (() => {
     function advanceVehicleStep() {
         if (!isLiveNavActive || navRouteCoords.length === 0) return;
 
-        // Dynamic step stride for long routes
         const stepStride = Math.max(1, Math.floor(navRouteCoords.length / 75));
         navCurrentCoordIdx = Math.min(navCurrentCoordIdx + stepStride, navRouteCoords.length - 1);
 
         const [currLon, currLat] = navRouteCoords[navCurrentCoordIdx];
 
         if (navCurrentCoordIdx >= navRouteCoords.length - 1) {
-            // Arrival reached
-            pauseDriveSimulation();
-
-            const turnDist = document.getElementById('navTurnDistance');
-            const turnInst = document.getElementById('navTurnInstruction');
-            const turnIcon = document.getElementById('navManeuverIcon');
-            const etaTime = document.getElementById('navEtaTime');
-            const remDist = document.getElementById('navRemainingDist');
-            const speedDisp = document.getElementById('navSpeedDisplay');
-
-            if (turnDist) turnDist.textContent = 'Arrived';
-            if (turnInst) turnInst.textContent = 'You have reached your destination!';
-            if (turnIcon) turnIcon.className = 'fa-solid fa-flag-checkered';
-            if (etaTime) etaTime.textContent = '0 min';
-            if (remDist) remDist.textContent = '0 m';
-            if (speedDisp) speedDisp.textContent = '0 km/h';
-
-            playRadioAlert('You have arrived at your destination.');
-            AppModule.showToast('Destination reached safely! 🌟', 'success');
-            if (typeof AppModule !== 'undefined' && AppModule.addPoints) {
-                AppModule.addPoints(50, 'Completed Hazard-Safe Navigation');
-            }
+            handleArrival();
             return;
         }
 
@@ -924,14 +903,13 @@ const RoutesModule = (() => {
         MapModule.showNavVehicle(currLat, currLon, iconClass, heading);
         MapModule.panTo(currLat, currLon);
 
-        updateNavHud(currLat, currLon);
+        updateNavHud(currLat, currLon, simSpeedKmh);
         checkHazardRadarProximity(currLat, currLon);
     }
 
-    function updateNavHud(currLat, currLon) {
+    function updateNavHud(currLat, currLon, liveSpeedKmh = 0) {
         if (!isLiveNavActive) return;
 
-        // 1. Calculate remaining distance from current coordinate index to destination
         let remainingMeters = 0;
         for (let i = navCurrentCoordIdx; i < navRouteCoords.length - 1; i++) {
             const p1 = navRouteCoords[i];
@@ -939,8 +917,8 @@ const RoutesModule = (() => {
             remainingMeters += haversineDistanceMeters(p1[1], p1[0], p2[1], p2[0]);
         }
 
-        // 2. Remaining minutes & arrival clock
-        const speedMetersPerMin = (simSpeedKmh * 1000) / 60;
+        const effectiveSpeed = liveSpeedKmh > 5 ? liveSpeedKmh : 30;
+        const speedMetersPerMin = (effectiveSpeed * 1000) / 60;
         const remainingMins = Math.max(1, Math.round(remainingMeters / speedMetersPerMin));
         const arrivalTime = new Date(Date.now() + remainingMins * 60000);
         const arrivalClock = arrivalTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -953,18 +931,14 @@ const RoutesModule = (() => {
         if (etaEl) etaEl.textContent = `${remainingMins} min`;
         if (distEl) distEl.textContent = formatDistance(remainingMeters);
         if (arrivalEl) arrivalEl.textContent = arrivalClock;
-        if (speedEl) {
-            const jitter = Math.floor(Math.random() * 3) - 1;
-            speedEl.textContent = `${Math.max(20, simSpeedKmh + jitter)} km/h`;
-        }
+        if (speedEl) speedEl.textContent = `${Math.max(0, Math.round(liveSpeedKmh))} km/h`;
 
-        // 3. Maneuver instruction card
         if (navManeuvers.length > 0) {
             if (currLat !== undefined && currLon !== undefined) {
                 const curM = navManeuvers[navActiveManeuverIdx];
                 if (curM) {
                     const distToM = haversineDistanceMeters(currLat, currLon, curM.lat, curM.lon);
-                    if (distToM < 40 && navActiveManeuverIdx < navManeuvers.length - 1) {
+                    if (distToM < 30 && navActiveManeuverIdx < navManeuvers.length - 1) {
                         navActiveManeuverIdx++;
                     }
                 }
@@ -980,9 +954,17 @@ const RoutesModule = (() => {
                 const turnInstEl = document.getElementById('navTurnInstruction');
                 const turnIconEl = document.getElementById('navManeuverIcon');
 
-                if (turnDistEl) turnDistEl.textContent = distM < 40 ? 'Now' : `In ${formatDistance(distM)}`;
+                if (turnDistEl) turnDistEl.textContent = distM < 35 ? 'Now' : `In ${formatDistance(distM)}`;
                 if (turnInstEl) turnInstEl.textContent = activeManeuver.instruction;
                 if (turnIconEl) turnIconEl.className = `fa-solid ${activeManeuver.icon}`;
+
+                // Speak upcoming turn instruction when within 120m
+                const speakKey = `m_${navActiveManeuverIdx}`;
+                if (distM <= 120 && !spokenManeuverSet.has(speakKey)) {
+                    spokenManeuverSet.add(speakKey);
+                    const prefix = distM < 40 ? 'Now, ' : `In ${Math.round(distM)} meters, `;
+                    playRadioAlert(`${prefix}${activeManeuver.instruction}`);
+                }
             }
         }
     }
@@ -1058,50 +1040,21 @@ const RoutesModule = (() => {
                     text = 'Arrive at destination';
                 } else if (mod) {
                     const modWord = mod.charAt(0).toUpperCase() + mod.slice(1);
-                    text = s.name ? `${modWord} onto ${s.name}` : `${modWord} ahead`;
+                    text = s.name ? `Turn ${modWord.toLowerCase()} onto ${s.name}` : `${modWord} ahead`;
                 } else if (s.name) {
                     text = `Continue onto ${s.name}`;
                 }
 
                 return {
                     instruction: text,
-                    icon: icon,
+                    icon,
                     lat: loc[1],
                     lon: loc[0],
                     distance: s.distance || 0
                 };
             });
         }
-
-        // Synthetic fallback maneuvers if steps are omitted
-        const coords = route.geometry.coordinates;
-        const synth = [];
-        if (coords && coords.length > 0) {
-            synth.push({
-                instruction: 'Depart and proceed along recommended corridor',
-                icon: 'fa-arrow-up',
-                lat: coords[0][1],
-                lon: coords[0][0],
-                distance: 250
-            });
-            const midIdx = Math.floor(coords.length / 2);
-            synth.push({
-                instruction: 'Follow corridor bypassing detected road threats',
-                icon: 'fa-arrow-turn-right',
-                lat: coords[midIdx][1],
-                lon: coords[midIdx][0],
-                distance: 400
-            });
-            const lastIdx = coords.length - 1;
-            synth.push({
-                instruction: 'Arrive at destination',
-                icon: 'fa-flag-checkered',
-                lat: coords[lastIdx][1],
-                lon: coords[lastIdx][0],
-                distance: 0
-            });
-        }
-        return synth;
+        return [];
     }
 
     function calculateBearing(lat1, lon1, lat2, lon2) {
@@ -1138,6 +1091,7 @@ const RoutesModule = (() => {
         startLiveNavigation,
         stopLiveNavigation,
         toggleDriveSimulation,
-        toggleVoiceMute
+        toggleVoiceMute,
+        openInGoogleMaps
     };
 })();

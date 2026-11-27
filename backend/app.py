@@ -6,7 +6,7 @@ import hashlib
 import secrets
 import sqlite3
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from io import BytesIO
 from PIL import Image
 from flask import Flask, jsonify, request, send_from_directory, send_file, Response
@@ -38,16 +38,8 @@ DB_PATH = os.path.join(DATA_DIR, "sirenroute.db")
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 MAX_CONTENT_LENGTH = 10 * 1024 * 1024
 
-# Admin usernames allowed to manage/delete all hazards
-_env_admins = os.getenv("ADMIN_USERNAMES", "admin,rachana,soha")
-ADMIN_USERNAMES = {u.strip().lower() for u in _env_admins.split(",") if u.strip()}
-
-MAX_CAPTURE_AGE_SECONDS = 10 * 60
-MAX_CAPTURE_FUTURE_SKEW_SECONDS = 90
-MAX_CAPTURE_ACCURACY_METERS = 500.0
-CAPTURE_COORD_TOLERANCE_METERS = 25.0
-MIN_CAPTURE_IMAGE_SIDE = 320
-GALLERY_EXIF_TAGS = (271, 272, 306, 36867, 34853)
+# Single main admin account allowed to manage/delete all hazards
+ADMIN_USERNAME = "rachana"
 
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
@@ -61,17 +53,6 @@ def get_db():
 def allowed_file(filename):
     return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
 
-def is_valid_image(file):
-    try:
-        image_data = file.read()
-        image = Image.open(BytesIO(image_data))
-        image.verify()
-        file.seek(0)
-        return True
-    except Exception:
-        file.seek(0)
-        return False
-
 def haversine_distance_meters(lat1, lon1, lat2, lon2):
     R = 6371000.0
     phi1 = math.radians(lat1)
@@ -82,18 +63,6 @@ def haversine_distance_meters(lat1, lon1, lat2, lon2):
          math.cos(phi1) * math.cos(phi2) * (math.sin(delta_lambda / 2.0) ** 2))
     c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
     return R * c
-
-def parse_captured_at(value):
-    if not value:
-        return None
-    try:
-        text = str(value).strip().replace("Z", "+00:00")
-        dt = datetime.fromisoformat(text)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except (ValueError, TypeError):
-        return None
 
 def get_authenticated_user(conn=None):
     auth_header = request.headers.get("Authorization", "")
@@ -116,7 +85,7 @@ def get_authenticated_user(conn=None):
 def is_admin_user(user_row):
     if not user_row:
         return False
-    return (user_row["username"] or "").strip().lower() in ADMIN_USERNAMES
+    return (user_row["username"] or "").strip().lower() == ADMIN_USERNAME
 
 def serialize_user(row):
     return {
@@ -214,6 +183,16 @@ def init_db():
             except Exception as e:
                 print(f"DB migration note for {col_name}: {e}")
 
+    # Always ensure the main admin account (rachana / rachana) exists
+    existing_admin = cursor.execute(
+        "SELECT id FROM users WHERE username = ?", (ADMIN_USERNAME,)
+    ).fetchone()
+    if not existing_admin:
+        cursor.execute("""
+            INSERT INTO users (username, display_name, password_hash, points, reports_filed, reports_verified)
+            VALUES (?, ?, ?, 0, 0, 0)
+        """, (ADMIN_USERNAME, "rachana", generate_password_hash("rachana")))
+
     cursor.execute("SELECT COUNT(*) FROM rewards")
     if cursor.fetchone()[0] == 0:
         default_rewards = [
@@ -298,7 +277,6 @@ Respond ONLY with a valid JSON object matching this schema:
                     break
                 except Exception as model_err:
                     last_err = model_err
-                    print(f"Model {m} failed: {model_err}, trying next...")
                     continue
 
             if response is None:
@@ -328,11 +306,7 @@ Respond ONLY with a valid JSON object matching this schema:
 
 def format_hazard(row):
     d = dict(row)
-    if d.get("image_filename"):
-        d["image_url"] = f"/uploads/{d['image_filename']}"
-    else:
-        d["image_url"] = None
-
+    d["image_url"] = f"/uploads/{d['image_filename']}" if d.get("image_filename") else None
     try:
         created_time = datetime.fromisoformat(str(d["created_at"]).replace("Z", ""))
         hours_old = (datetime.utcnow() - created_time).total_seconds() / 3600.0
@@ -341,7 +315,6 @@ def format_hazard(row):
     except Exception:
         d["hours_old"] = 0
         d["is_stale"] = False
-
     return d
 
 @app.errorhandler(413)
@@ -441,7 +414,7 @@ def submit_verified_report():
     user = get_authenticated_user(conn)
     if not user:
         conn.close()
-        return jsonify({"error": "Please log in or sign up in the Rewards tab before reporting a hazard."}), 401
+        return jsonify({"error": "Please log in before reporting a hazard."}), 401
 
     hazard_type = (request.form.get("hazard_type") or "pothole").strip().lower()
     severity = (request.form.get("severity") or "medium").strip().lower()
@@ -573,18 +546,14 @@ def redeem_user_coupon():
     }), 200
 
 # ==========================================
-# EXISTING CORE ROUTES
+# CORE ROUTES
 # ==========================================
 
 @app.route("/")
 def home():
     accept = request.headers.get("Accept", "")
     if "application/json" in accept and "text/html" not in accept:
-        return jsonify({
-            "name": "SirenRoute API",
-            "version": "2.5.0",
-            "status": "running"
-        })
+        return jsonify({"name": "SirenRoute API", "version": "2.6.0", "status": "running"})
     index_file = os.path.join(FRONTEND_DIR, "index.html")
     if os.path.exists(index_file):
         return send_file(index_file)
@@ -610,7 +579,7 @@ def locate_me():
     geo_data = None
     try:
         url = "https://ipwho.is/" if client_ip in ("127.0.0.1", "localhost", "::1", None) else f"https://ipwho.is/{client_ip}"
-        req = urllib.request.Request(url, headers={"User-Agent": "SirenRoute/2.2"})
+        req = urllib.request.Request(url, headers={"User-Agent": "SirenRoute/2.6"})
         with urllib.request.urlopen(req, timeout=3.5) as r:
             data = json.loads(r.read().decode())
             if data.get("success") and data.get("latitude") and data.get("longitude"):
@@ -623,27 +592,8 @@ def locate_me():
                     "country": data.get("country"),
                     "source": "network_ip"
                 }
-    except Exception as e:
-        print("ipwho.is backend fetch failed:", e)
-
-    if not geo_data:
-        try:
-            url = "https://ipapi.co/json/" if client_ip in ("127.0.0.1", "localhost", "::1", None) else f"https://ipapi.co/{client_ip}/json/"
-            req = urllib.request.Request(url, headers={"User-Agent": "SirenRoute/2.2"})
-            with urllib.request.urlopen(req, timeout=3.5) as r:
-                data = json.loads(r.read().decode())
-                if data.get("latitude") and data.get("longitude"):
-                    geo_data = {
-                        "success": True,
-                        "latitude": float(data["latitude"]),
-                        "longitude": float(data["longitude"]),
-                        "city": data.get("city") or "Local Area",
-                        "region": data.get("region"),
-                        "country": data.get("country_name"),
-                        "source": "network_ip"
-                    }
-        except Exception as e:
-            print("ipapi.co backend fetch failed:", e)
+    except Exception:
+        pass
 
     if not geo_data:
         geo_data = {
@@ -655,7 +605,6 @@ def locate_me():
             "country": "India",
             "source": "default_fallback"
         }
-
     return jsonify(geo_data)
 
 @app.route("/hazards", methods=["GET"])
@@ -672,15 +621,12 @@ def get_hazards():
     if status and status.lower() != "all":
         query += " AND status = ?"
         params.append(status.lower())
-
     if severity and severity.lower() in ["low", "medium", "high"]:
         query += " AND severity = ?"
         params.append(severity.lower())
-
     if hazard_type and hazard_type != "all":
         query += " AND hazard_type LIKE ?"
         params.append(f"%{hazard_type}%")
-
     if resolved is not None:
         query += " AND resolved = ?"
         params.append(1 if resolved.lower() in ["1", "true"] else 0)
@@ -689,29 +635,11 @@ def get_hazards():
     params.append(limit)
 
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(query, tuple(params))
-    rows = cursor.fetchall()
+    rows = conn.execute(query, tuple(params)).fetchall()
     conn.close()
 
     hazards = [format_hazard(r) for r in rows]
-    return jsonify({
-        "count": len(hazards),
-        "hazards": hazards
-    }), 200
-
-@app.route("/hazards/<int:hazard_id>", methods=["GET"])
-def get_hazard(hazard_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
-    row = cursor.fetchone()
-    conn.close()
-
-    if row is None:
-        return jsonify({"error": "Hazard not found"}), 404
-
-    return jsonify({"hazard": format_hazard(row)}), 200
+    return jsonify({"count": len(hazards), "hazards": hazards}), 200
 
 @app.route("/hazards/<int:hazard_id>/upvote", methods=["POST"])
 @app.route("/hazards/<int:hazard_id>/vote", methods=["POST"])
@@ -721,7 +649,6 @@ def vote_hazard(hazard_id):
 
     conn = get_db()
     cursor = conn.cursor()
-
     if vote_type == "up":
         cursor.execute("UPDATE hazards SET upvotes = upvotes + 1 WHERE id = ?", (hazard_id,))
     elif vote_type == "down":
@@ -734,16 +661,13 @@ def vote_hazard(hazard_id):
         conn.close()
         return jsonify({"error": "Hazard not found"}), 404
 
-    cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
-    row = cursor.fetchone()
+    row = conn.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,)).fetchone()
     if (row["upvotes"] - row["downvotes"]) >= 3 and row["status"] != "verified":
         cursor.execute("UPDATE hazards SET status = 'verified' WHERE id = ?", (hazard_id,))
 
     conn.commit()
-    cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
-    updated = format_hazard(cursor.fetchone())
+    updated = format_hazard(conn.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,)).fetchone())
     conn.close()
-
     return jsonify({"message": "Vote recorded", "hazard": updated}), 200
 
 @app.route("/hazards/<int:hazard_id>/resolve", methods=["POST"])
@@ -752,26 +676,22 @@ def resolve_hazard(hazard_id):
     user = get_authenticated_user(conn)
     if not user:
         conn.close()
-        return jsonify({"error": "Please log in to mark hazards as resolved."}), 401
+        return jsonify({"error": "Not allowed to modify this hazard"}), 401
 
-    cursor = conn.cursor()
-    cursor.execute("SELECT user_id FROM hazards WHERE id = ?", (hazard_id,))
-    row = cursor.fetchone()
+    row = conn.execute("SELECT user_id FROM hazards WHERE id = ?", (hazard_id,)).fetchone()
     if row is None:
         conn.close()
         return jsonify({"error": "Hazard not found"}), 404
 
     if not is_admin_user(user) and row["user_id"] != user["id"]:
         conn.close()
-        return jsonify({"error": "Only the uploader or an admin can mark this hazard as resolved."}), 403
+        return jsonify({"error": "Not allowed to modify this hazard"}), 403
 
-    cursor.execute("UPDATE hazards SET resolved = 1 WHERE id = ?", (hazard_id,))
+    conn.execute("UPDATE hazards SET resolved = 1 WHERE id = ?", (hazard_id,))
     conn.commit()
-    cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
-    updated = format_hazard(cursor.fetchone())
+    updated = format_hazard(conn.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,)).fetchone())
     conn.close()
-
-    return jsonify({"message": "Hazard marked as resolved by civic maintenance", "hazard": updated}), 200
+    return jsonify({"message": "Hazard marked as resolved", "hazard": updated}), 200
 
 @app.route("/hazards/<int:hazard_id>", methods=["DELETE"])
 def delete_hazard(hazard_id):
@@ -779,20 +699,17 @@ def delete_hazard(hazard_id):
     user = get_authenticated_user(conn)
     if not user:
         conn.close()
-        return jsonify({"error": "Please log in to delete a hazard report."}), 401
+        return jsonify({"error": "Not allowed to delete"}), 401
 
-    cursor = conn.cursor()
-    cursor.execute("SELECT image_filename, user_id FROM hazards WHERE id = ?", (hazard_id,))
-    row = cursor.fetchone()
-
+    row = conn.execute("SELECT image_filename, user_id FROM hazards WHERE id = ?", (hazard_id,)).fetchone()
     if row is None:
         conn.close()
         return jsonify({"error": "Hazard not found"}), 404
 
-    # Strict ownership check: only the uploader or a saved admin user can delete
+    # Only main admin (rachana) or the user who uploaded it can delete
     if not is_admin_user(user) and row["user_id"] != user["id"]:
         conn.close()
-        return jsonify({"error": "Permission denied: you can only delete hazards that you uploaded."}), 403
+        return jsonify({"error": "Not allowed to delete"}), 403
 
     if row["image_filename"]:
         img_path = os.path.join(app.config["UPLOAD_FOLDER"], row["image_filename"])
@@ -802,69 +719,42 @@ def delete_hazard(hazard_id):
             except Exception as e:
                 print(f"Error removing image: {e}")
 
-    cursor.execute("DELETE FROM hazards WHERE id = ?", (hazard_id,))
+    conn.execute("DELETE FROM hazards WHERE id = ?", (hazard_id,))
     conn.commit()
     conn.close()
-
     return jsonify({"message": f"Hazard {hazard_id} deleted successfully"}), 200
 
 @app.route("/rewards", methods=["GET"])
 def get_rewards():
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM rewards ORDER BY points_cost ASC")
-    rows = cursor.fetchall()
+    rows = conn.execute("SELECT * FROM rewards ORDER BY points_cost ASC").fetchall()
     conn.close()
-
-    rewards = [dict(r) for r in rows]
-    return jsonify({"rewards": rewards}), 200
+    return jsonify({"rewards": [dict(r) for r in rows]}), 200
 
 @app.route("/civic/stats", methods=["GET"])
 def get_civic_stats():
     conn = get_db()
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT COUNT(*) FROM hazards")
-    total_hazards = cursor.fetchone()[0]
-
-    cursor.execute("SELECT COUNT(*) FROM hazards WHERE status = 'verified'")
-    verified_hazards = cursor.fetchone()[0]
-
-    cursor.execute("SELECT COUNT(*) FROM hazards WHERE severity = 'high' AND resolved = 0")
-    urgent_critical = cursor.fetchone()[0]
-
-    cursor.execute("SELECT COUNT(*) FROM hazards WHERE resolved = 1")
-    resolved_count = cursor.fetchone()[0]
-
-    cursor.execute("""
-        SELECT hazard_type, COUNT(*) as count
-        FROM hazards
-        GROUP BY hazard_type
-        ORDER BY count DESC
-    """)
-    type_breakdown = {r["hazard_type"]: r["count"] for r in cursor.fetchall()}
-
+    total_hazards = conn.execute("SELECT COUNT(*) FROM hazards").fetchone()[0]
+    verified_hazards = conn.execute("SELECT COUNT(*) FROM hazards WHERE status = 'verified'").fetchone()[0]
+    urgent_critical = conn.execute("SELECT COUNT(*) FROM hazards WHERE severity = 'high' AND resolved = 0").fetchone()[0]
+    resolved_count = conn.execute("SELECT COUNT(*) FROM hazards WHERE resolved = 1").fetchone()[0]
+    rows = conn.execute("SELECT hazard_type, COUNT(*) as count FROM hazards GROUP BY hazard_type ORDER BY count DESC").fetchall()
     conn.close()
-
     return jsonify({
         "total_hazards": total_hazards,
         "verified_hazards": verified_hazards,
         "urgent_critical": urgent_critical,
         "resolved_count": resolved_count,
         "verification_rate": round((verified_hazards / total_hazards * 100), 1) if total_hazards > 0 else 0,
-        "type_breakdown": type_breakdown
+        "type_breakdown": {r["hazard_type"]: r["count"] for r in rows}
     }), 200
 
 @app.route("/civic/export", methods=["GET"])
 def export_civic_geojson():
     export_format = request.args.get("format", "geojson").lower()
-
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hazards")
-    rows = cursor.fetchall()
+    rows = conn.execute("SELECT * FROM hazards").fetchall()
     conn.close()
-
     hazards = [format_hazard(r) for r in rows]
 
     if export_format == "csv":
@@ -877,36 +767,20 @@ def export_civic_geojson():
             writer.writerow([h["id"], h["hazard_type"], h["severity"], h["status"], h["latitude"], h["longitude"], h["description"], h["ai_verified"], h["ai_confidence"], h["upvotes"], h["resolved"], h["created_at"], h.get("reporter_name")])
         return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment;filename=sirenroute_hazards.csv"})
 
-    features = []
-    for h in hazards:
-        features.append({
-            "type": "Feature",
-            "geometry": {
-                "type": "Point",
-                "coordinates": [h["longitude"], h["latitude"]]
-            },
-            "properties": {
-                "id": h["id"],
-                "hazard_type": h["hazard_type"],
-                "severity": h["severity"],
-                "status": h["status"],
-                "description": h["description"],
-                "ai_verified": bool(h["ai_verified"]),
-                "ai_confidence": h["ai_confidence"],
-                "upvotes": h["upvotes"],
-                "resolved": bool(h["resolved"]),
-                "created_at": h["created_at"],
-                "reporter_name": h.get("reporter_name")
-            }
-        })
+    features = [{
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [h["longitude"], h["latitude"]]},
+        "properties": {
+            "id": h["id"], "hazard_type": h["hazard_type"], "severity": h["severity"],
+            "status": h["status"], "description": h["description"], "ai_verified": bool(h["ai_verified"]),
+            "ai_confidence": h["ai_confidence"], "upvotes": h["upvotes"], "resolved": bool(h["resolved"]),
+            "created_at": h["created_at"], "reporter_name": h.get("reporter_name")
+        }
+    } for h in hazards]
 
     return jsonify({
         "type": "FeatureCollection",
-        "metadata": {
-            "title": "SirenRoute Municipal Hazard GIS Export",
-            "generated_at": datetime.utcnow().isoformat(),
-            "count": len(features)
-        },
+        "metadata": {"title": "SirenRoute Municipal Hazard GIS Export", "generated_at": datetime.utcnow().isoformat(), "count": len(features)},
         "features": features
     }), 200
 
@@ -930,7 +804,6 @@ def reset_demo_data():
     """, sample_hazards)
     conn.commit()
     conn.close()
-
     return jsonify({"message": "Demo data reset successfully", "count": len(sample_hazards)}), 200
 
 @app.route("/uploads/<path:filename>")
@@ -942,27 +815,22 @@ def check_route_hazards():
     data = request.get_json() or {}
     points = data.get("coordinates", [])
     buffer_meters = float(data.get("radius_meters", 85.0))
-
     if not points:
         return jsonify({"error": "coordinates list is required"}), 400
 
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hazards WHERE status != 'rejected' AND resolved = 0")
-    all_hazards = [format_hazard(r) for r in cursor.fetchall()]
+    all_hazards = [format_hazard(r) for r in conn.execute("SELECT * FROM hazards WHERE status != 'rejected' AND resolved = 0").fetchall()]
     conn.close()
 
     impacted_hazards = []
     seen_ids = set()
-
     for p in points:
         plat, plon = float(p[0]), float(p[1])
         for h in all_hazards:
             hid = h["id"]
             if hid in seen_ids:
                 continue
-            hlat, hlon = float(h["latitude"]), float(h["longitude"])
-            dist = haversine_distance_meters(plat, plon, hlat, hlon)
+            dist = haversine_distance_meters(plat, plon, float(h["latitude"]), float(h["longitude"]))
             if dist <= buffer_meters:
                 seen_ids.add(hid)
                 h_copy = dict(h)
@@ -1010,12 +878,10 @@ def seed_demo_if_empty():
     if count == 0:
         with app.test_client() as client:
             client.post("/demo/reset")
-        print("Database was empty: demo hazards loaded.")
 
 seed_demo_if_empty()
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 5001))
     debug = os.getenv("FLASK_DEBUG", "False").lower() in ["true", "1"]
-    print(f"Starting SirenRoute on port {port} (debug={debug})...")
     app.run(host="0.0.0.0", port=port, debug=debug)
