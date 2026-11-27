@@ -1,14 +1,14 @@
 /**
  * SirenRoute Routes Module
  * Handles hazard-aware route calculation using OSRM, multi-route alternatives comparison,
- * real live GPS turn-by-turn navigation, Google Maps safe-route handoff, and radio-style voice alerts.
+ * real live GPS turn-by-turn navigation, Google Maps safe-route handoff, and spoken voice alerts.
  */
 const RoutesModule = (() => {
     let candidateRoutes = [];
     let selectedRouteIndex = 0;
     let lastStartCoords = null;
     let lastEndCoords = null;
-    let audioContext = null;
+    let activeNavUtterance = null;
 
     // Live Turn-by-Turn Navigation Engine State
     let isLiveNavActive = false;
@@ -420,52 +420,39 @@ const RoutesModule = (() => {
         MapModule.drawRoute(active.geometry.coordinates, !active.isSafe);
     }
 
-    // Audio & Voice Hazard Alert Engine
+    // Spoken Voice Hazard Alert Engine
     function playRadioAlert(textToSpeak) {
         if (navVoiceMuted) return;
         if (typeof AppModule !== 'undefined' && !AppModule.isVoiceAlertsEnabled()) return;
+        if (!('speechSynthesis' in window)) return;
 
-        playSirenChime();
-
-        setTimeout(() => {
-            if ('speechSynthesis' in window) {
-                window.speechSynthesis.cancel();
-                const utterance = new SpeechSynthesisUtterance(textToSpeak);
-                utterance.rate = 1.05;
-                utterance.pitch = 1.0;
-                utterance.volume = 1.0;
-                window.speechSynthesis.speak(utterance);
-            }
-        }, 350);
-    }
-
-    function playSirenChime() {
         try {
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            if (!AudioCtx) return;
+            if (window.speechSynthesis.speaking) {
+                window.speechSynthesis.cancel();
+            }
+            window.speechSynthesis.resume();
 
-            if (!audioContext) audioContext = new AudioCtx();
-            if (audioContext.state === 'suspended') audioContext.resume();
+            activeNavUtterance = new SpeechSynthesisUtterance(textToSpeak);
+            activeNavUtterance.lang = 'en-US';
+            activeNavUtterance.rate = 1.02;
+            activeNavUtterance.pitch = 1.0;
+            activeNavUtterance.volume = 1.0;
 
-            const osc = audioContext.createOscillator();
-            const gain = audioContext.createGain();
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(520, audioContext.currentTime);
-            osc.frequency.exponentialRampToValueAtTime(880, audioContext.currentTime + 0.15);
-            gain.gain.setValueAtTime(0.2, audioContext.currentTime);
-            gain.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.35);
+            const voices = window.speechSynthesis.getVoices();
+            const preferred = voices.find(v => /en/i.test(v.lang) && /Google|Samantha|Daniel|Alex|Natural/i.test(v.name))
+                || voices.find(v => /en/i.test(v.lang));
+            if (preferred) activeNavUtterance.voice = preferred;
 
-            osc.connect(gain);
-            gain.connect(audioContext.destination);
-            osc.start();
-            osc.stop(audioContext.currentTime + 0.35);
-        } catch (e) {}
+            window.speechSynthesis.speak(activeNavUtterance);
+        } catch (e) {
+            console.warn('Voice alert error:', e);
+        }
     }
 
     function playDemoVoiceAlert() {
         const text = 'SirenRoute Caution: Severe crater pothole detected 120 meters ahead on the right lane. Please reduce speed.';
         playRadioAlert(text);
-        AppModule.showToast('Radio-style voice alert triggered!', 'info');
+        AppModule.showToast('Voice alert triggered!', 'info');
     }
 
     function clearRoute() {

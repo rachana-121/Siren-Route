@@ -1,6 +1,6 @@
 /**
  * SirenRoute Main Application Coordinator
- * Handles cinematic intro with sound/voice, mandatory full-screen login gate,
+ * Handles cinematic intro with spoken welcome voice, mandatory full-screen login gate,
  * server-synced user profile & points, on-demand map visibility, and settings.
  */
 const AppModule = (() => {
@@ -13,6 +13,7 @@ const AppModule = (() => {
     let currentUser = null;
     let authMode = 'login';
     let appInitialized = false;
+    let activeUtterance = null;
 
     let vehicleMode = localStorage.getItem('sirenroute_vehicle') || 'two_wheeler';
     let voiceAlertsEnabled = localStorage.getItem('sirenroute_voice_alerts') !== 'false';
@@ -24,13 +25,18 @@ const AppModule = (() => {
         localStorage.removeItem('sirenroute_my_reports');
         localStorage.removeItem('sirenroute_my_verified');
 
+        // Preload browser speech voices
+        if ('speechSynthesis' in window) {
+            window.speechSynthesis.getVoices();
+        }
+
         bindIntroEvents();
         bindAuthEvents();
         checkSessionSilently();
     }
 
     /* =====================================================
-       NETFLIX-STYLE INTRO SPLASH + CHIME & VOICE
+       NETFLIX-STYLE INTRO SPLASH + SPOKEN WELCOME VOICE
        ===================================================== */
     function bindIntroEvents() {
         const enterBtn = document.getElementById('enterAppBtn');
@@ -51,41 +57,21 @@ const AppModule = (() => {
     }
 
     function playWelcomeIntroAudio() {
-        // 1. Cinematic chord chime via Web Audio API
+        if (!('speechSynthesis' in window)) return;
         try {
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            if (AudioCtx) {
-                const ctx = new AudioCtx();
-                const now = ctx.currentTime;
-                const notes = [261.63, 329.63, 392.0, 523.25]; // C major rising chord
-                notes.forEach((freq, idx) => {
-                    const osc = ctx.createOscillator();
-                    const gain = ctx.createGain();
-                    osc.type = 'triangle';
-                    osc.frequency.setValueAtTime(freq, now + idx * 0.08);
-                    gain.gain.setValueAtTime(0.001, now + idx * 0.08);
-                    gain.gain.exponentialRampToValueAtTime(0.14, now + idx * 0.08 + 0.05);
-                    gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.08 + 0.7);
-                    osc.connect(gain);
-                    gain.connect(ctx.destination);
-                    osc.start(now + idx * 0.08);
-                    osc.stop(now + idx * 0.08 + 0.72);
-                });
-            }
-        } catch (e) {
-            console.warn('Intro chime skipped:', e);
-        }
+            window.speechSynthesis.resume();
+            activeUtterance = new SpeechSynthesisUtterance('Welcome to SirenRoute');
+            activeUtterance.lang = 'en-US';
+            activeUtterance.rate = 0.98;
+            activeUtterance.pitch = 1.0;
+            activeUtterance.volume = 1.0;
 
-        // 2. Spoken "Welcome to SirenRoute"
-        try {
-            if ('speechSynthesis' in window) {
-                window.speechSynthesis.cancel();
-                const msg = new SpeechSynthesisUtterance('Welcome to SirenRoute');
-                msg.rate = 0.98;
-                msg.pitch = 1.05;
-                msg.volume = 1.0;
-                window.speechSynthesis.speak(msg);
-            }
+            const voices = window.speechSynthesis.getVoices();
+            const preferred = voices.find(v => /en/i.test(v.lang) && /Google|Samantha|Daniel|Alex|Natural/i.test(v.name))
+                || voices.find(v => /en/i.test(v.lang));
+            if (preferred) activeUtterance.voice = preferred;
+
+            window.speechSynthesis.speak(activeUtterance);
         } catch (e) {
             console.warn('Intro voice skipped:', e);
         }
