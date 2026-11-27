@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -213,9 +212,7 @@
                         </div>
 
                         <!-- Route Comparison Cards (Fastest vs Safest) -->
-                        <div class="route-alternatives-grid" id="routeAlternativesGrid">
-                            <!-- Populated dynamically with Route 1 and Route 2 cards -->
-                        </div>
+                        <div class="route-alternatives-grid" id="routeAlternativesGrid"></div>
 
                         <!-- AI Recommendation Banner -->
                         <div class="ai-recommendation-banner" id="routeRecommendationBanner">
@@ -245,9 +242,7 @@
                             <span class="threats-title">
                                 <i class="fa-solid fa-triangle-exclamation"></i> Hazards Detected Along Path
                             </span>
-                            <div id="routeHazardsList" class="route-hazards-list">
-                                <!-- Populated dynamically -->
-                            </div>
+                            <div id="routeHazardsList" class="route-hazards-list"></div>
                         </div>
                     </div>
                 </section>
@@ -258,6 +253,15 @@
                         <div class="header-badge"><i class="fa-solid fa-brain"></i> Powered by Gemini 3.5 Flash</div>
                         <h2>Report Road Hazard</h2>
                         <p>Capture a live photograph of the incident. GPS coordinates and capture time will be embedded into the photograph before Gemini AI verification.</p>
+                    </div>
+
+                    <!-- Login Prompt Banner (shown only when logged out) -->
+                    <div id="reportAuthNotice" class="gps-camera-info" style="display:none; justify-content: space-between; align-items: center;">
+                        <div>
+                            <i class="fa-solid fa-user-lock"></i>
+                            <span><strong>Login required:</strong> Sign in on the Rewards tab to submit reports and earn verified points.</span>
+                        </div>
+                        <button type="button" id="goToLoginBtn" class="btn btn-primary btn-sm" style="flex-shrink:0;">Log In</button>
                     </div>
 
                     <form id="hazardForm" class="hazard-form">
@@ -297,7 +301,6 @@
                             <textarea id="hazardDescription" rows="3" placeholder="Describe lane impact, depth, obstacles, or night visibility risks..." required></textarea>
                         </div>
 
-                        <!-- Coordinates are auto-filled from the GPS camera capture and cannot be typed manually -->
                         <div class="form-row">
                             <div class="form-group col">
                                 <label for="hazardLat">Latitude</label>
@@ -309,7 +312,6 @@
                             </div>
                         </div>
 
-                        <!-- Kept in the DOM (hidden) so existing JS lookups don't break -->
                         <div class="form-helpers" style="display:none;">
                             <button type="button" id="useGpsForHazardBtn" class="btn-text">
                                 <i class="fa-solid fa-location-crosshairs"></i> Use GPS
@@ -326,8 +328,6 @@
                             </label>
 
                             <div class="gps-camera-container" id="gpsCameraContainer">
-
-                                <!-- Camera Instructions -->
                                 <div class="gps-camera-info">
                                     <i class="fa-solid fa-location-dot"></i>
                                     <span>
@@ -337,16 +337,8 @@
                                     </span>
                                 </div>
 
-                                <!-- Camera Preview with live GPS / time overlay -->
                                 <div class="camera-preview-container" id="cameraPreviewContainer" style="display:none;">
-                                    <video
-                                        id="hazardCameraVideo"
-                                        autoplay
-                                        playsinline
-                                        muted
-                                        aria-label="Live camera preview">
-                                    </video>
-
+                                    <video id="hazardCameraVideo" autoplay playsinline muted aria-label="Live camera preview"></video>
                                     <div class="gps-live-overlay" id="gpsLiveOverlay">
                                         <div class="gps-overlay-place" id="overlayPlace">Locating...</div>
                                         <div class="gps-overlay-coords" id="overlayCoords">Lat: -- | Lon: --</div>
@@ -354,150 +346,75 @@
                                     </div>
                                 </div>
 
-                                <!-- Captured Photograph Preview -->
                                 <div class="dropzone-preview" id="dropzonePreview" style="display:none;">
-                                    <img
-                                        id="imagePreviewImg"
-                                        src=""
-                                        alt="GPS-stamped hazard evidence photograph">
-
-                                    <button
-                                        type="button"
-                                        id="removeImageBtn"
-                                        class="btn-remove-img"
-                                        title="Remove captured photograph">
+                                    <img id="imagePreviewImg" src="" alt="GPS-stamped hazard evidence photograph">
+                                    <button type="button" id="removeImageBtn" class="btn-remove-img" title="Remove captured photograph">
                                         <i class="fa-solid fa-trash"></i>
                                     </button>
                                 </div>
 
-                                <!-- Camera Placeholder -->
                                 <div class="dropzone-content" id="dropzoneContent">
                                     <i class="fa-solid fa-camera-retro"></i>
                                     <span>Capture Road Hazard Photograph</span>
-                                    <span class="dropzone-hint">
-                                        Camera access and GPS permission are required
-                                    </span>
+                                    <span class="dropzone-hint">Camera access and GPS permission are required</span>
                                 </div>
 
-                                <!-- Camera Controls -->
                                 <div class="gps-camera-controls">
-
-                                    <button
-                                        type="button"
-                                        id="startCameraBtn"
-                                        class="btn btn-primary btn-block">
-                                        <i class="fa-solid fa-camera"></i>
-                                        Open Camera
+                                    <button type="button" id="startCameraBtn" class="btn btn-primary btn-block">
+                                        <i class="fa-solid fa-camera"></i> Open Camera
                                     </button>
-
-                                    <button
-                                        type="button"
-                                        id="capturePhotoBtn"
-                                        class="btn btn-hazard btn-block"
-                                        style="display:none;"
-                                        disabled>
-                                        <i class="fa-solid fa-circle-dot"></i>
-                                        Capture Photograph
+                                    <button type="button" id="capturePhotoBtn" class="btn btn-hazard btn-block" style="display:none;" disabled>
+                                        <i class="fa-solid fa-circle-dot"></i> Capture Photograph
                                     </button>
-
-                                    <button
-                                        type="button"
-                                        id="retakePhotoBtn"
-                                        class="btn btn-secondary btn-block"
-                                        style="display:none;">
-                                        <i class="fa-solid fa-rotate"></i>
-                                        Retake Photograph
+                                    <button type="button" id="retakePhotoBtn" class="btn btn-secondary btn-block" style="display:none;">
+                                        <i class="fa-solid fa-rotate"></i> Retake Photograph
                                     </button>
-
-                                    <button
-                                        type="button"
-                                        id="stopCameraBtn"
-                                        class="btn btn-secondary btn-block"
-                                        style="display:none;">
-                                        <i class="fa-solid fa-video-slash"></i>
-                                        Close Camera
+                                    <button type="button" id="stopCameraBtn" class="btn btn-secondary btn-block" style="display:none;">
+                                        <i class="fa-solid fa-video-slash"></i> Close Camera
                                     </button>
                                 </div>
 
-                                <!-- Camera and GPS Status -->
-                                <div
-                                    id="cameraStatus"
-                                    class="camera-status"
-                                    role="status"
-                                    aria-live="polite">
+                                <div id="cameraStatus" class="camera-status" role="status" aria-live="polite">
                                     Camera not started.
                                 </div>
 
-                                <!-- Capture Metadata -->
-                                <div
-                                    id="captureMetadata"
-                                    class="capture-metadata"
-                                    style="display:none;">
-
+                                <div id="captureMetadata" class="capture-metadata" style="display:none;">
                                     <div class="capture-metadata-heading">
-                                        <i class="fa-solid fa-shield-check"></i>
-                                        Capture Information
+                                        <i class="fa-solid fa-shield-check"></i> Capture Information
                                     </div>
-
                                     <div class="capture-metadata-row">
-                                        <span>
-                                            <i class="fa-solid fa-map-location-dot"></i>
-                                            Place
-                                        </span>
+                                        <span><i class="fa-solid fa-map-location-dot"></i> Place</span>
                                         <strong id="capturePlace">--</strong>
                                     </div>
-
                                     <div class="capture-metadata-row">
-                                        <span>
-                                            <i class="fa-solid fa-location-crosshairs"></i>
-                                            Latitude
-                                        </span>
+                                        <span><i class="fa-solid fa-location-crosshairs"></i> Latitude</span>
                                         <strong id="captureLatitude">--</strong>
                                     </div>
-
                                     <div class="capture-metadata-row">
-                                        <span>
-                                            <i class="fa-solid fa-location-dot"></i>
-                                            Longitude
-                                        </span>
+                                        <span><i class="fa-solid fa-location-dot"></i> Longitude</span>
                                         <strong id="captureLongitude">--</strong>
                                     </div>
-
                                     <div class="capture-metadata-row">
-                                        <span>
-                                            <i class="fa-solid fa-bullseye"></i>
-                                            GPS Accuracy
-                                        </span>
+                                        <span><i class="fa-solid fa-bullseye"></i> GPS Accuracy</span>
                                         <strong id="captureAccuracy">--</strong>
                                     </div>
-
                                     <div class="capture-metadata-row">
-                                        <span>
-                                            <i class="fa-solid fa-calendar-days"></i>
-                                            Capture Date
-                                        </span>
+                                        <span><i class="fa-solid fa-calendar-days"></i> Capture Date</span>
                                         <strong id="captureDate">--</strong>
                                     </div>
-
                                     <div class="capture-metadata-row">
-                                        <span>
-                                            <i class="fa-solid fa-clock"></i>
-                                            Capture Time
-                                        </span>
+                                        <span><i class="fa-solid fa-clock"></i> Capture Time</span>
                                         <strong id="captureTime">--</strong>
                                     </div>
                                 </div>
 
-                                <!-- Hidden canvas used by JavaScript to create the
-                                     GPS-watermarked photograph -->
                                 <canvas id="hazardCameraCanvas" style="display:none;"></canvas>
-
                             </div>
 
                             <p class="dropzone-hint">
                                 <i class="fa-solid fa-lock"></i>
                                 Location and capture time are collected when you take the photograph.
-                                The photograph and its capture information are sent for hazard verification.
+                                Points are awarded only after Gemini AI verifies the hazard.
                             </p>
                         </div>
 
@@ -539,30 +456,55 @@
                         </div>
                     </div>
 
-                    <div id="hazardsListContainer" class="hazards-cards-list">
-                        <!-- Populated dynamically -->
-                    </div>
+                    <div id="hazardsListContainer" class="hazards-cards-list"></div>
                 </section>
 
-                <!-- TAB 4: REWARDS, POINTS & DEMO COUPONS -->
+                <!-- TAB 4: REWARDS, ACCOUNTS & PARTNER COUPONS -->
                 <section class="tab-pane" id="rewardsTab">
                     <div class="pane-header">
                         <div class="header-badge"><i class="fa-solid fa-award"></i> Community Incentives</div>
-                        <h2>Rewards & Partner Coupons</h2>
-                        <p>Earn Eco-Points for verified hazard reports. Redeem points for discounts at local cafés, fuel stations, and bike service centers.</p>
+                        <h2>Account & Rewards</h2>
+                        <p>Sign in to track your verified hazard uploads across devices. Points are awarded only for AI-verified road hazards.</p>
                     </div>
 
-                    <!-- User Profile Card (Personalized per Device) -->
-                    <div class="user-rewards-card">
+                    <!-- Login / Sign Up Card (Shown when logged out) -->
+                    <div class="user-rewards-card" id="authGateCard">
+                        <div style="display:flex; gap:8px; margin-bottom:4px;">
+                            <button type="button" id="authModeLoginBtn" class="btn btn-primary btn-sm" style="flex:1;">Log In</button>
+                            <button type="button" id="authModeRegisterBtn" class="btn btn-secondary btn-sm" style="flex:1;">Create Account</button>
+                        </div>
+
+                        <form id="authForm" style="display:flex; flex-direction:column; gap:10px;">
+                            <div class="form-group" id="authDisplayNameGroup" style="display:none; margin-bottom:0;">
+                                <label for="authDisplayName">Full Name</label>
+                                <input type="text" id="authDisplayName" placeholder="e.g. Rachana" autocomplete="name">
+                            </div>
+                            <div class="form-group" style="margin-bottom:0;">
+                                <label for="authUsername">Username</label>
+                                <input type="text" id="authUsername" placeholder="e.g. rachana121" autocomplete="username" required>
+                            </div>
+                            <div class="form-group" style="margin-bottom:0;">
+                                <label for="authPassword">Password</label>
+                                <input type="password" id="authPassword" placeholder="Minimum 4 characters" autocomplete="current-password" required>
+                            </div>
+                            <div id="authErrorMsg" style="color: #ef4444; font-size: 0.8rem; display:none;"></div>
+                            <button type="submit" id="authSubmitBtn" class="btn btn-primary btn-block">
+                                <i class="fa-solid fa-right-to-bracket"></i> Log In
+                            </button>
+                        </form>
+                    </div>
+
+                    <!-- User Profile Card (Shown when logged in) -->
+                    <div class="user-rewards-card" id="userProfileCard" style="display:none;">
                         <div class="rewards-profile-top">
                             <div class="avatar-box">
                                 <i class="fa-solid fa-user-shield"></i>
                             </div>
                             <div class="profile-info">
-                                <div style="display: flex; align-items: center; gap: 6px;">
-                                    <h3 id="profileUserName">Road Guardian</h3>
-                                    <button type="button" id="editProfileNameBtn" class="btn-card-action" title="Set your display name" style="padding: 2px 7px; font-size: 0.7rem;">
-                                        <i class="fa-solid fa-pen"></i> Edit
+                                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                    <h3 id="profileUserName">User</h3>
+                                    <button type="button" id="logoutBtn" class="btn-card-action btn-del" title="Log out" style="padding: 2px 7px; font-size: 0.7rem;">
+                                        <i class="fa-solid fa-right-from-bracket"></i> Log Out
                                     </button>
                                 </div>
                                 <div class="rank-badge" id="profileRankBadge"><i class="fa-solid fa-shield"></i> Level 1: Road Scout</div>
@@ -574,7 +516,7 @@
                         </div>
 
                         <div class="profile-progress-bar">
-                            <div class="progress-fill" id="profileProgressFill" style="width: 0%;"></div>
+                            <div class="progress-fill" id="profileProgressFill" style="width: 5%;"></div>
                         </div>
                         <div class="progress-labels">
                             <span id="profileCurrentTierLabel">Level 1: 0 PTS</span>
@@ -600,9 +542,7 @@
                     <!-- Coupons Catalog -->
                     <div class="rewards-catalog-section">
                         <h3><i class="fa-solid fa-ticket"></i> Redeemable Partner Offers</h3>
-                        <div class="coupons-grid" id="couponsGridContainer">
-                            <!-- Populated dynamically from /rewards -->
-                        </div>
+                        <div class="coupons-grid" id="couponsGridContainer"></div>
                     </div>
                 </section>
 
@@ -637,7 +577,6 @@
                         </div>
                     </div>
 
-                    <!-- Municipal Export Actions -->
                     <div class="civic-actions-card">
                         <h3><i class="fa-solid fa-file-export"></i> Municipal Data Export</h3>
                         <p>Export validated spatial hazard data for integration with city GIS, ArcGIS, or maintenance dispatch crews.</p>
@@ -651,12 +590,9 @@
                         </div>
                     </div>
 
-                    <!-- Hazard Type Breakdown -->
                     <div class="hazard-breakdown-card">
                         <h3><i class="fa-solid fa-chart-column"></i> Hazard Category Distribution</h3>
-                        <div class="breakdown-list" id="civicTypeBreakdown">
-                            <!-- Populated dynamically -->
-                        </div>
+                        <div class="breakdown-list" id="civicTypeBreakdown"></div>
                     </div>
                 </section>
 
@@ -665,20 +601,10 @@
                     <div class="pane-header">
                         <div class="header-badge"><i class="fa-solid fa-sliders"></i> System Preferences</div>
                         <h2>Application Settings</h2>
-                        <p>Customize your commuter profile, vehicle safety mode, audio alerts, and map display.</p>
+                        <p>Customize your vehicle safety mode, audio alerts, and map display.</p>
                     </div>
 
                     <div class="settings-form">
-                        <!-- Commuter Profile Name -->
-                        <div class="settings-card">
-                            <h3><i class="fa-solid fa-user-shield"></i> Commuter Profile</h3>
-                            <p class="settings-sub">Your display name and points are saved locally on this device.</p>
-                            <div class="input-with-action" style="margin-top: 8px;">
-                                <input type="text" id="settingUserNameInput" placeholder="Enter your name (e.g. Soha)">
-                                <button type="button" id="saveUserNameBtn" class="btn btn-primary btn-sm">Save Name</button>
-                            </div>
-                        </div>
-
                         <!-- System Health & Diagnostics -->
                         <div class="settings-card diagnostics-card">
                             <div class="diagnostics-header">
@@ -839,7 +765,6 @@
 
                 <!-- Live Turn-by-Turn Navigation HUD Overlay -->
                 <div id="liveNavHud" class="live-nav-hud" style="display: none;">
-                    <!-- Top Turn Instruction Card (Google Maps / Waze HUD style) -->
                     <div class="nav-hud-top">
                         <div class="nav-turn-card">
                             <div class="nav-turn-icon-box" id="navManeuverIconBox">
@@ -854,7 +779,6 @@
                             </button>
                         </div>
 
-                        <!-- Dynamic Approaching Hazard Alert Banner -->
                         <div id="navHazardAlertBanner" class="nav-hazard-alert" style="display: none;">
                             <div class="nav-hazard-pulse-icon">
                                 <i class="fa-solid fa-triangle-exclamation"></i>
@@ -866,7 +790,6 @@
                         </div>
                     </div>
 
-                    <!-- Bottom Navigation Status Bar (ETA, Distance, Speed, Controls) -->
                     <div class="nav-hud-bottom">
                         <div class="nav-stat-group">
                             <div class="nav-stat-val text-primary" id="navEtaTime">14 min</div>

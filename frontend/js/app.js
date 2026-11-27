@@ -1,31 +1,41 @@
 /**
  * SirenRoute Main Application Coordinator
- * Manages tabs, personalized user profile & points, vehicle profile modes,
- * radio voice alert toggles, settings sync, and geolocation.
+ * Manages authentication, server-synced user profile & points, tabs,
+ * vehicle profile modes, radio voice alert toggles, settings, and geolocation.
  */
 const AppModule = (() => {
+    const API_BASE = window.location.origin.startsWith('http')
+        ? window.location.origin
+        : 'http://localhost:5001';
+
     let userLocation = null;
-    let userName = localStorage.getItem('sirenroute_user_name') || 'Road Guardian';
-    let points = parseInt(localStorage.getItem('sirenroute_points') || '0', 10);
-    let myReportsCount = parseInt(localStorage.getItem('sirenroute_my_reports') || '0', 10);
-    let myVerifiedCount = parseInt(localStorage.getItem('sirenroute_my_verified') || '0', 10);
+    let authToken = localStorage.getItem('sirenroute_auth_token') || null;
+    let currentUser = null;
+    let authMode = 'login'; // 'login' or 'register'
+
     let vehicleMode = localStorage.getItem('sirenroute_vehicle') || 'two_wheeler';
     let voiceAlertsEnabled = localStorage.getItem('sirenroute_voice_alerts') !== 'false';
     let alertDistance = parseInt(localStorage.getItem('sirenroute_alert_distance') || '150', 10);
 
     function init() {
+        // Clear legacy local-only points so only server-verified points are used
+        localStorage.removeItem('sirenroute_points');
+        localStorage.removeItem('sirenroute_my_reports');
+        localStorage.removeItem('sirenroute_my_verified');
+
         // Initialize Submodules
         MapModule.init();
         ReportsModule.init();
         RoutesModule.init();
 
         bindGlobalEvents();
+        bindAuthEvents();
         bindSettingsEvents();
         updateVehicleUI();
-        updateProfileUI();
-        updatePointsUI();
         updateAudioToggleUI();
+        renderAuthUI();
 
+        fetchCurrentUser();
         checkBackendHealth();
         requestUserLocation();
 
@@ -36,8 +46,216 @@ const AppModule = (() => {
         }, 45000);
     }
 
+    function bindAuthEvents() {
+        const loginModeBtn = document.getElementById('authModeLoginBtn');
+        const registerModeBtn = document.getElementById('authModeRegisterBtn');
+        const authForm = document.getElementById('authForm');
+        const logoutBtn = document.getElementById('logoutBtn');
+        const goToLoginBtn = document.getElementById('goToLoginBtn');
+
+        if (loginModeBtn) {
+            loginModeBtn.addEventListener('click', () => setAuthMode('login'));
+        }
+        if (registerModeBtn) {
+            registerModeBtn.addEventListener('click', () => setAuthMode('register'));
+        }
+        if (authForm) {
+            authForm.addEventListener('submit', handleAuthSubmit);
+        }
+        if (logoutBtn) {
+            logoutBtn.addEventListener('click', handleLogout);
+        }
+        if (goToLoginBtn) {
+            goToLoginBtn.addEventListener('click', () => switchTab('rewardsTab'));
+        }
+    }
+
+    function setAuthMode(mode) {
+        authMode = mode;
+        const loginBtn = document.getElementById('authModeLoginBtn');
+        const regBtn = document.getElementById('authModeRegisterBtn');
+        const nameGroup = document.getElementById('authDisplayNameGroup');
+        const submitBtn = document.getElementById('authSubmitBtn');
+        const errBox = document.getElementById('authErrorMsg');
+
+        if (errBox) errBox.style.display = 'none';
+
+        if (mode === 'register') {
+            if (loginBtn) loginBtn.className = 'btn btn-secondary btn-sm';
+            if (regBtn) regBtn.className = 'btn btn-primary btn-sm';
+            if (nameGroup) nameGroup.style.display = 'flex';
+            if (submitBtn) submitBtn.innerHTML = '<i class="fa-solid fa-user-plus"></i> Create Account';
+        } else {
+            if (loginBtn) loginBtn.className = 'btn btn-primary btn-sm';
+            if (regBtn) regBtn.className = 'btn btn-secondary btn-sm';
+            if (nameGroup) nameGroup.style.display = 'none';
+            if (submitBtn) submitBtn.innerHTML = '<i class="fa-solid fa-right-to-bracket"></i> Log In';
+        }
+    }
+
+    async function handleAuthSubmit(e) {
+        e.preventDefault();
+        const username = (document.getElementById('authUsername')?.value || '').trim();
+        const password = document.getElementById('authPassword')?.value || '';
+        const displayName = (document.getElementById('authDisplayName')?.value || '').trim();
+        const errBox = document.getElementById('authErrorMsg');
+        const submitBtn = document.getElementById('authSubmitBtn');
+
+        if (errBox) errBox.style.display = 'none';
+        if (submitBtn) submitBtn.disabled = true;
+
+        const endpoint = authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
+        const payload = authMode === 'register'
+            ? { username, password, display_name: displayName || username }
+            : { username, password };
+
+        try {
+            const res = await fetch(`${API_BASE}${endpoint}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+
+            if (!res.ok) {
+                throw new Error(data.error || 'Authentication failed');
+            }
+
+            authToken = data.token;
+            localStorage.setItem('sirenroute_auth_token', authToken);
+            currentUser = data.user;
+
+            document.getElementById('authPassword').value = '';
+            renderAuthUI();
+            showToast(data.message || 'Signed in successfully!', 'success');
+        } catch (err) {
+            if (errBox) {
+                errBox.textContent = err.message;
+                errBox.style.display = 'block';
+            }
+            showToast(err.message, 'error');
+        } finally {
+            if (submitBtn) submitBtn.disabled = false;
+        }
+    }
+
+    async function fetchCurrentUser() {
+        if (!authToken) {
+            currentUser = null;
+            renderAuthUI();
+            return;
+        }
+
+        try {
+            const res = await fetch(`${API_BASE}/api/auth/me`, {
+                headers: { 'Authorization': `Bearer ${authToken}` }
+            });
+            if (res.ok) {
+                const data = await res.json();
+                if (data.authenticated && data.user) {
+                    currentUser = data.user;
+                } else {
+                    authToken = null;
+                    currentUser = null;
+                    localStorage.removeItem('sirenroute_auth_token');
+                }
+            }
+        } catch (err) {
+            console.warn('Could not verify session:', err);
+        }
+        renderAuthUI();
+    }
+
+    async function handleLogout() {
+        if (authToken) {
+            try {
+                await fetch(`${API_BASE}/api/auth/logout`, {
+                    method: 'POST',
+                    headers: { 'Authorization': `Bearer ${authToken}` }
+                });
+            } catch (e) {
+                console.warn('Logout note:', e);
+            }
+        }
+        authToken = null;
+        currentUser = null;
+        localStorage.removeItem('sirenroute_auth_token');
+        renderAuthUI();
+        showToast('Logged out', 'info');
+    }
+
+    function setCurrentUser(user) {
+        currentUser = user;
+        renderAuthUI();
+    }
+
+    function renderAuthUI() {
+        const authGate = document.getElementById('authGateCard');
+        const profileCard = document.getElementById('userProfileCard');
+        const reportNotice = document.getElementById('reportAuthNotice');
+        const navPoints = document.getElementById('navPointsCount');
+
+        if (!currentUser) {
+            if (authGate) authGate.style.display = 'flex';
+            if (profileCard) profileCard.style.display = 'none';
+            if (reportNotice) reportNotice.style.display = 'flex';
+            if (navPoints) navPoints.textContent = '0';
+            return;
+        }
+
+        if (authGate) authGate.style.display = 'none';
+        if (profileCard) profileCard.style.display = 'flex';
+        if (reportNotice) reportNotice.style.display = 'none';
+
+        const pts = Number(currentUser.points || 0);
+        const reportsFiled = Number(currentUser.reports_filed || 0);
+        const reportsVerified = Number(currentUser.reports_verified || 0);
+
+        const nameEl = document.getElementById('profileUserName');
+        const profilePoints = document.getElementById('profilePointsVal');
+        if (nameEl) nameEl.textContent = currentUser.display_name || currentUser.username;
+        if (navPoints) navPoints.textContent = pts;
+        if (profilePoints) profilePoints.textContent = pts;
+
+        // Tier calculation based on server-verified points
+        let tierTitle = 'Level 1: Road Scout';
+        let currentFloor = 0;
+        let nextTarget = 150;
+        let nextLabel = 'Level 2 (Road Sentinel): 150 PTS';
+
+        if (pts >= 400) {
+            tierTitle = 'Level 3: City Guardian';
+            currentFloor = 400;
+            nextTarget = 800;
+            nextLabel = 'Level 4 (Safety Legend): 800 PTS';
+        } else if (pts >= 150) {
+            tierTitle = 'Level 2: Road Sentinel';
+            currentFloor = 150;
+            nextTarget = 400;
+            nextLabel = 'Level 3 (City Guardian): 400 PTS';
+        }
+
+        const rankBadge = document.getElementById('profileRankBadge');
+        if (rankBadge) rankBadge.innerHTML = `<i class="fa-solid fa-shield"></i> ${tierTitle}`;
+
+        const pct = pts === 0 ? 0 : Math.min(100, Math.max(5, Math.round(((pts - currentFloor) / (nextTarget - currentFloor)) * 100)));
+        const fill = document.getElementById('profileProgressFill');
+        if (fill) fill.style.width = `${pct}%`;
+
+        const curLabel = document.getElementById('profileCurrentTierLabel');
+        const nxtLabel = document.getElementById('profileNextTierLabel');
+        if (curLabel) curLabel.textContent = `${tierTitle.split(':')[0]}: ${pts} PTS`;
+        if (nxtLabel) nxtLabel.textContent = nextLabel;
+
+        const repEl = document.getElementById('statsReportCount');
+        const verEl = document.getElementById('statsVerifiedCount');
+        const drvEl = document.getElementById('statsDriversProtected');
+        if (repEl) repEl.textContent = reportsFiled;
+        if (verEl) verEl.textContent = reportsVerified;
+        if (drvEl) drvEl.textContent = reportsVerified * 35;
+    }
+
     function bindGlobalEvents() {
-        // Tab Switching
         const tabBtns = document.querySelectorAll('.tab-btn');
         tabBtns.forEach(btn => {
             btn.addEventListener('click', () => {
@@ -53,22 +271,22 @@ const AppModule = (() => {
                 const targetPane = document.getElementById(targetTabId);
                 if (targetPane) targetPane.classList.add('active');
 
-                // Close live navigation HUD when switching away from Navigate tab
                 if (targetTabId !== 'routesTab' && typeof RoutesModule !== 'undefined' && RoutesModule.stopLiveNavigation) {
                     RoutesModule.stopLiveNavigation(true);
                 }
 
-                // If opening civic tab, refresh civic stats
                 if (targetTabId === 'civicTab') {
                     ReportsModule.loadHazards();
                 }
 
-                // Force map resize check
+                if (targetTabId === 'rewardsTab') {
+                    fetchCurrentUser();
+                }
+
                 MapModule.invalidateSize();
             });
         });
 
-        // Mobile Sidebar Toggle
         const toggleSidebarBtn = document.getElementById('toggleSidebarBtn');
         const sidebar = document.getElementById('sidebar');
         if (toggleSidebarBtn && sidebar) {
@@ -77,7 +295,6 @@ const AppModule = (() => {
             });
         }
 
-        // Navbar Quick Toggles
         const navVehiclePill = document.getElementById('navVehiclePill');
         if (navVehiclePill) {
             navVehiclePill.addEventListener('click', () => {
@@ -98,19 +315,14 @@ const AppModule = (() => {
 
         const navPointsPill = document.getElementById('navPointsPill');
         if (navPointsPill) {
-            navPointsPill.addEventListener('click', () => {
-                switchTab('rewardsTab');
-            });
+            navPointsPill.addEventListener('click', () => switchTab('rewardsTab'));
         }
 
         const navHazardsPill = document.getElementById('navHazardsPill');
         if (navHazardsPill) {
-            navHazardsPill.addEventListener('click', () => {
-                switchTab('hazardsTab');
-            });
+            navHazardsPill.addEventListener('click', () => switchTab('hazardsTab'));
         }
 
-        // Floating Action Buttons
         const locateMeBtn = document.getElementById('locateMeBtn');
         if (locateMeBtn) {
             locateMeBtn.addEventListener('click', () => requestUserLocation(true));
@@ -143,12 +355,9 @@ const AppModule = (() => {
             });
         }
 
-        // Location Precision Banner Controls
         const enableGpsBtn = document.getElementById('enableGpsBtn');
         if (enableGpsBtn) {
-            enableGpsBtn.addEventListener('click', () => {
-                requestUserLocation(true, true);
-            });
+            enableGpsBtn.addEventListener('click', () => requestUserLocation(true, true));
         }
 
         const adjustPinBtn = document.getElementById('adjustPinBtn');
@@ -159,38 +368,9 @@ const AppModule = (() => {
                 }, 'Click anywhere on the map to place your exact location pin');
             });
         }
-
-        // Edit Profile Name directly from Rewards Card
-        const editNameBtn = document.getElementById('editProfileNameBtn');
-        if (editNameBtn) {
-            editNameBtn.addEventListener('click', () => {
-                const entered = prompt('Enter your display name:', userName);
-                if (entered !== null && entered.trim()) {
-                    setUserName(entered.trim());
-                    showToast(`Display name updated to ${userName}`, 'success');
-                }
-            });
-        }
     }
 
     function bindSettingsEvents() {
-        // Save Display Name in Settings
-        const saveNameBtn = document.getElementById('saveUserNameBtn');
-        const nameInput = document.getElementById('settingUserNameInput');
-        if (saveNameBtn && nameInput) {
-            nameInput.value = userName;
-            saveNameBtn.addEventListener('click', () => {
-                const cleaned = nameInput.value.trim();
-                if (!cleaned) {
-                    showToast('Please enter a valid name', 'error');
-                    return;
-                }
-                setUserName(cleaned);
-                showToast(`Profile name saved as ${userName}`, 'success');
-            });
-        }
-
-        // Vehicle Profile Selection
         const vehicleCards = document.querySelectorAll('.vehicle-card');
         vehicleCards.forEach(card => {
             card.addEventListener('click', () => {
@@ -203,7 +383,6 @@ const AppModule = (() => {
             });
         });
 
-        // Audio Voice Switch in Settings
         const voiceSwitch = document.getElementById('settingVoiceEnabled');
         if (voiceSwitch) {
             voiceSwitch.checked = voiceAlertsEnabled;
@@ -214,7 +393,6 @@ const AppModule = (() => {
             });
         }
 
-        // Distance Slider
         const distSlider = document.getElementById('settingAlertDistance');
         const distVal = document.getElementById('distVal');
         if (distSlider && distVal) {
@@ -227,7 +405,6 @@ const AppModule = (() => {
             });
         }
 
-        // Test Voice in Settings
         const testVoiceBtn = document.getElementById('testVoiceBtn');
         if (testVoiceBtn) {
             testVoiceBtn.addEventListener('click', () => {
@@ -236,7 +413,6 @@ const AppModule = (() => {
             });
         }
 
-        // Map Theme Switcher
         const mapThemeSelect = document.getElementById('settingMapTheme');
         if (mapThemeSelect) {
             mapThemeSelect.addEventListener('change', (e) => {
@@ -245,7 +421,6 @@ const AppModule = (() => {
             });
         }
 
-        // Save Gemini API Key
         const saveKeyBtn = document.getElementById('saveGeminiKeyBtn');
         const keyInput = document.getElementById('settingGeminiKey');
         if (saveKeyBtn && keyInput) {
@@ -260,13 +435,12 @@ const AppModule = (() => {
             });
         }
 
-        // Reset Demo Scenario
         const resetDemoBtn = document.getElementById('resetDemoBtn');
         if (resetDemoBtn) {
             resetDemoBtn.addEventListener('click', async () => {
                 if (!confirm('Reload pitch demo scenario? This seeds the official Bangalore hazard corridor.')) return;
                 try {
-                    const res = await fetch(`${ReportsModule.API_BASE}/demo/reset`, { method: 'POST' });
+                    const res = await fetch(`${API_BASE}/demo/reset`, { method: 'POST' });
                     if (res.ok) {
                         showToast('Hackathon demo scenario reloaded successfully!', 'success');
                         ReportsModule.loadHazards();
@@ -278,27 +452,9 @@ const AppModule = (() => {
             });
         }
 
-        // Service Health Diagnostics Ping
         const runDiagnosticsBtn = document.getElementById('runDiagnosticsBtn');
         if (runDiagnosticsBtn) {
-            runDiagnosticsBtn.addEventListener('click', () => {
-                runDiagnostics(true);
-            });
-        }
-    }
-
-    function setUserName(newName) {
-        userName = newName.slice(0, 40);
-        localStorage.setItem('sirenroute_user_name', userName);
-        updateProfileUI();
-    }
-
-    function updateProfileUI() {
-        const nameEl = document.getElementById('profileUserName');
-        const settingInput = document.getElementById('settingUserNameInput');
-        if (nameEl) nameEl.textContent = userName;
-        if (settingInput && document.activeElement !== settingInput) {
-            settingInput.value = userName;
+            runDiagnosticsBtn.addEventListener('click', () => runDiagnostics(true));
         }
     }
 
@@ -323,7 +479,6 @@ const AppModule = (() => {
             label.textContent = 'Fleet / Logistics';
         }
 
-        // Sync card active state in settings
         document.querySelectorAll('.vehicle-card').forEach(card => {
             if (card.getAttribute('data-vehicle') === vehicleMode) card.classList.add('active');
             else card.classList.remove('active');
@@ -350,73 +505,6 @@ const AppModule = (() => {
         if (voiceSwitch) voiceSwitch.checked = voiceAlertsEnabled;
     }
 
-    function updatePointsUI() {
-        const navPoints = document.getElementById('navPointsCount');
-        const profilePoints = document.getElementById('profilePointsVal');
-        if (navPoints) navPoints.textContent = points;
-        if (profilePoints) profilePoints.textContent = points;
-
-        // Tier calculation based on personal earned points
-        let tierTitle = 'Level 1: Road Scout';
-        let currentFloor = 0;
-        let nextTarget = 150;
-        let nextLabel = 'Level 2 (Road Sentinel): 150 PTS';
-
-        if (points >= 400) {
-            tierTitle = 'Level 3: City Guardian';
-            currentFloor = 400;
-            nextTarget = 800;
-            nextLabel = 'Level 4 (Safety Legend): 800 PTS';
-        } else if (points >= 150) {
-            tierTitle = 'Level 2: Road Sentinel';
-            currentFloor = 150;
-            nextTarget = 400;
-            nextLabel = 'Level 3 (City Guardian): 400 PTS';
-        }
-
-        const rankBadge = document.getElementById('profileRankBadge');
-        if (rankBadge) {
-            rankBadge.innerHTML = `<i class="fa-solid fa-shield"></i> ${tierTitle}`;
-        }
-
-        const pct = Math.min(100, Math.max(5, Math.round(((points - currentFloor) / (nextTarget - currentFloor)) * 100)));
-        const fill = document.getElementById('profileProgressFill');
-        if (fill) fill.style.width = `${pct}%`;
-
-        const curLabel = document.getElementById('profileCurrentTierLabel');
-        const nxtLabel = document.getElementById('profileNextTierLabel');
-        if (curLabel) curLabel.textContent = `${tierTitle.split(':')[0]}: ${points} PTS`;
-        if (nxtLabel) nxtLabel.textContent = nextLabel;
-
-        // Personal impact counters
-        const repEl = document.getElementById('statsReportCount');
-        const verEl = document.getElementById('statsVerifiedCount');
-        const drvEl = document.getElementById('statsDriversProtected');
-        if (repEl) repEl.textContent = myReportsCount;
-        if (verEl) verEl.textContent = myVerifiedCount;
-        if (drvEl) drvEl.textContent = myVerifiedCount * 35;
-    }
-
-    function recordHazardUpload(isVerified = true) {
-        myReportsCount += 1;
-        if (isVerified) myVerifiedCount += 1;
-        localStorage.setItem('sirenroute_my_reports', myReportsCount);
-        localStorage.setItem('sirenroute_my_verified', myVerifiedCount);
-        updatePointsUI();
-    }
-
-    function addPoints(amount) {
-        points += amount;
-        localStorage.setItem('sirenroute_points', points);
-        updatePointsUI();
-    }
-
-    function deductPoints(amount) {
-        points = Math.max(0, points - amount);
-        localStorage.setItem('sirenroute_points', points);
-        updatePointsUI();
-    }
-
     async function checkBackendHealth() {
         await runDiagnostics(false);
     }
@@ -434,7 +522,7 @@ const AppModule = (() => {
         let healthData = null;
 
         try {
-            const res = await fetch(`${ReportsModule.API_BASE}/health`, { cache: 'no-store' });
+            const res = await fetch(`${API_BASE}/health`, { cache: 'no-store' });
             pingMs = Math.max(1, Math.round(performance.now() - t0));
             if (res.ok) {
                 isOnline = true;
@@ -465,7 +553,7 @@ const AppModule = (() => {
 
         if (diagBackendStatus) {
             if (isOnline) {
-                diagBackendStatus.innerHTML = '<span class="status-indicator"></span> Online (Port 5001)';
+                diagBackendStatus.innerHTML = '<span class="status-indicator"></span> Online';
                 diagBackendStatus.style.color = '#10b981';
             } else {
                 diagBackendStatus.innerHTML = '<span class="status-indicator" style="background:#ef4444;box-shadow:none;"></span> Disconnected';
@@ -539,9 +627,8 @@ const AppModule = (() => {
             showToast('Requesting GPS satellite fix... Please click "Allow" on the browser prompt.', 'info');
         }
 
-        // 1. Instantly query first-party backend endpoint for reliable network IP location
         try {
-            const res = await fetch(`${ReportsModule.API_BASE}/api/locate-me`);
+            const res = await fetch(`${API_BASE}/api/locate-me`);
             if (res.ok) {
                 const data = await res.json();
                 if (data && data.success && data.latitude && data.longitude) {
@@ -554,7 +641,6 @@ const AppModule = (() => {
             console.warn('Backend locate-me error:', e);
         }
 
-        // 2. Concurrently query browser GPS for high-precision satellite coordinates
         if (navigator.geolocation) {
             navigator.geolocation.getCurrentPosition(
                 (pos) => {
@@ -652,16 +738,19 @@ const AppModule = (() => {
 
     return {
         init,
+        switchTab,
+        getAuthToken: () => authToken,
+        getCurrentUser: () => currentUser,
+        setCurrentUser,
+        getPoints: () => (currentUser ? Number(currentUser.points || 0) : 0),
+        addPoints: () => {}, // Disabled locally: points are only awarded by the server on verified uploads
+        deductPoints: () => {},
         getUserLocation,
         getUserCoords,
         requestUserLocation,
         setUserLocationManual,
         setBackendStatus,
         showToast,
-        getPoints: () => points,
-        addPoints,
-        deductPoints,
-        recordHazardUpload,
         getVehicleMode: () => vehicleMode,
         isVoiceAlertsEnabled: () => voiceAlertsEnabled,
         getAlertDistance: () => alertDistance

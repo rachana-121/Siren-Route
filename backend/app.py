@@ -3,12 +3,14 @@ import uuid
 import json
 import math
 import hashlib
+import secrets
 import sqlite3
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from PIL import Image
 from flask import Flask, jsonify, request, send_from_directory, send_file, Response
+from werkzeug.security import generate_password_hash, check_password_hash
 
 try:
     from dotenv import load_dotenv
@@ -29,7 +31,6 @@ if has_cors:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 FRONTEND_DIR = os.path.join(PROJECT_ROOT, "frontend")
-# On a host with a persistent disk, set DATA_DIR (e.g. /data) so the database and photos survive restarts
 DATA_DIR = os.getenv("DATA_DIR", BASE_DIR)
 os.makedirs(DATA_DIR, exist_ok=True)
 UPLOAD_FOLDER = os.path.join(DATA_DIR, "uploads")
@@ -37,14 +38,11 @@ DB_PATH = os.path.join(DATA_DIR, "sirenroute.db")
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 MAX_CONTENT_LENGTH = 10 * 1024 * 1024
 
-# ---- Live GPS camera capture rules (server-side enforcement) ----
-MAX_CAPTURE_AGE_SECONDS = 10 * 60      # photo must have been captured within the last 10 minutes
-MAX_CAPTURE_FUTURE_SKEW_SECONDS = 90   # tolerate small clock differences between phone and server
-MAX_CAPTURE_ACCURACY_METERS = 500.0    # keep in sync with MAX_GPS_ACCURACY_M in reports.js
-CAPTURE_COORD_TOLERANCE_METERS = 25.0  # photo GPS must match the hazard's coordinates
-MIN_CAPTURE_IMAGE_SIDE = 320           # reject tiny / thumbnail images
-# EXIF tags that exist in gallery / camera-app photos but never in a canvas-generated live capture:
-# 271 Make, 272 Model, 306 DateTime, 36867 DateTimeOriginal, 34853 GPSInfo
+MAX_CAPTURE_AGE_SECONDS = 10 * 60
+MAX_CAPTURE_FUTURE_SKEW_SECONDS = 90
+MAX_CAPTURE_ACCURACY_METERS = 500.0
+CAPTURE_COORD_TOLERANCE_METERS = 25.0
+MIN_CAPTURE_IMAGE_SIDE = 320
 GALLERY_EXIF_TAGS = (271, 272, 306, 36867, 34853)
 
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
@@ -82,7 +80,6 @@ def haversine_distance_meters(lat1, lon1, lat2, lon2):
     return R * c
 
 def parse_captured_at(value):
-    """Parse an ISO-8601 timestamp (e.g. 2026-11-22T10:15:30.123Z) into an aware UTC datetime."""
     if not value:
         return None
     try:
@@ -94,16 +91,39 @@ def parse_captured_at(value):
     except (ValueError, TypeError):
         return None
 
+def get_authenticated_user(conn=None):
+    """Read Bearer token from Authorization header and return the matching user row (or None)."""
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return None
+    token = auth_header.replace("Bearer ", "", 1).strip()
+    if not token:
+        return None
+
+    close_conn = False
+    if conn is None:
+        conn = get_db()
+        close_conn = True
+
+    row = conn.execute("SELECT * FROM users WHERE auth_token = ?", (token,)).fetchone()
+    if close_conn:
+        conn.close()
+    return row
+
+def serialize_user(row):
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "points": int(row["points"] or 0),
+        "reports_filed": int(row["reports_filed"] or 0),
+        "reports_verified": int(row["reports_verified"] or 0)
+    }
+
 def validate_live_capture(form, file_bytes, hazard_row):
-    """
-    Check that an uploaded photograph was captured live through the in-app GPS camera.
-    Returns (error_message, details). error_message is None when everything is valid.
-    """
-    # 1. The client must declare a live camera capture
     if (form.get("capture_source") or "").strip() != "live_camera":
         return "Only photographs taken live with the GPS camera are accepted. Gallery uploads are not allowed.", None
 
-    # 2. GPS coordinates + accuracy
     try:
         cap_lat = float(form.get("latitude"))
         cap_lon = float(form.get("longitude"))
@@ -117,7 +137,6 @@ def validate_live_capture(form, file_bytes, hazard_row):
     if cap_acc < 0 or cap_acc > MAX_CAPTURE_ACCURACY_METERS:
         return f"GPS accuracy is too low (±{round(cap_acc)} m). Wait for a better GPS fix and retake the photograph.", None
 
-    # 3. Capture timestamp must be recent and not in the future
     captured_at = parse_captured_at(form.get("captured_at"))
     if captured_at is None:
         return "A valid capture time is required with the photograph.", None
@@ -129,12 +148,10 @@ def validate_live_capture(form, file_bytes, hazard_row):
     if age_seconds > MAX_CAPTURE_AGE_SECONDS:
         return "This photograph is too old. Please take a fresh photograph with the GPS camera.", None
 
-    # 4. Photo location must match the location of the hazard report
     dist = haversine_distance_meters(cap_lat, cap_lon, float(hazard_row["latitude"]), float(hazard_row["longitude"]))
     if dist > CAPTURE_COORD_TOLERANCE_METERS:
         return "Photograph location does not match the reported hazard location.", None
 
-    # 5. Image checks: valid JPEG, big enough, and no gallery / camera-app metadata
     try:
         img = Image.open(BytesIO(file_bytes))
         img.verify()
@@ -172,6 +189,21 @@ def init_db():
     conn = get_db()
     cursor = conn.cursor()
 
+    # Users Table (Real Accounts & Server-Side Points)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            display_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            auth_token TEXT,
+            points INTEGER DEFAULT 0,
+            reports_filed INTEGER DEFAULT 0,
+            reports_verified INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
     # Hazards Table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS hazards (
@@ -191,7 +223,9 @@ def init_db():
             upvotes INTEGER DEFAULT 0,
             downvotes INTEGER DEFAULT 0,
             resolved INTEGER DEFAULT 0,
-            points_awarded INTEGER DEFAULT 0
+            points_awarded INTEGER DEFAULT 0,
+            user_id INTEGER,
+            reporter_name TEXT
         )
     """)
 
@@ -210,7 +244,6 @@ def init_db():
         )
     """)
 
-    # Dynamic migrations for existing hazards table
     cursor.execute("PRAGMA table_info(hazards)")
     columns = [row["name"] for row in cursor.fetchall()]
 
@@ -225,12 +258,13 @@ def init_db():
         "downvotes": "INTEGER DEFAULT 0",
         "resolved": "INTEGER DEFAULT 0",
         "points_awarded": "INTEGER DEFAULT 0",
-        # GPS camera capture metadata
         "capture_source": "TEXT",
         "captured_at": "TEXT",
         "capture_accuracy": "REAL",
         "place_name": "TEXT",
-        "image_hash": "TEXT"
+        "image_hash": "TEXT",
+        "user_id": "INTEGER",
+        "reporter_name": "TEXT"
     }
     for col_name, col_type in needed_columns.items():
         if col_name not in columns:
@@ -239,7 +273,6 @@ def init_db():
             except Exception as e:
                 print(f"DB migration note for {col_name}: {e}")
 
-    # Seed Default Partner Rewards if empty
     cursor.execute("SELECT COUNT(*) FROM rewards")
     if cursor.fetchone()[0] == 0:
         default_rewards = [
@@ -259,8 +292,8 @@ def init_db():
 
 init_db()
 
-def analyze_hazard_image(filepath, hazard_type="pothole", description=""):
-    api_key = os.getenv("GEMINI_API_KEY")
+def analyze_hazard_image(filepath, hazard_type="pothole", description="", override_api_key=None):
+    api_key = override_api_key or os.getenv("GEMINI_API_KEY")
     result = {
         "is_road_hazard": True,
         "hazard_type": hazard_type,
@@ -305,7 +338,6 @@ Respond ONLY with a valid JSON object matching this schema:
   "analysis": string
 }}"""
 
-            # Model cascade: gemini-3.5-flash (primary active vision model), fallback to gemini-flash-latest, gemini-3.8-flash
             candidate_models = ["gemini-3.5-flash", "gemini-flash-latest", "gemini-3.8-flash", "gemini-2.5-pro"]
             response = None
             used_model = "gemini-3.5-flash"
@@ -345,7 +377,7 @@ Respond ONLY with a valid JSON object matching this schema:
                 w, h = img.size
                 fmt = img.format or "JPEG"
                 result["analysis"] = (
-                    f"[Simulated AI - Set GEMINI_API_KEY in backend/.env for live Gemini Flash] "
+                    f"[Simulated AI - Set GEMINI_API_KEY in Render Environment Variables for live Gemini Flash] "
                     f"Verified {fmt} image ({w}x{h}). Visual patterns consistent with road conditions."
                 )
                 result["ai_provider"] = "simulated"
@@ -360,7 +392,6 @@ def format_hazard(row):
     else:
         d["image_url"] = None
 
-    # Time decay degradation check (reports older than 48h lose freshness score if unconfirmed)
     try:
         created_time = datetime.fromisoformat(str(d["created_at"]).replace("Z", ""))
         hours_old = (datetime.utcnow() - created_time).total_seconds() / 3600.0
@@ -376,22 +407,243 @@ def format_hazard(row):
 def file_too_large(_err):
     return jsonify({"error": "Photograph is too large (maximum 10 MB)."}), 413
 
+# ==========================================
+# USER AUTHENTICATION & PROFILE ENDPOINTS
+# ==========================================
+
+@app.route("/api/auth/register", methods=["POST"])
+def register_user():
+    data = request.get_json() or {}
+    username = (data.get("username") or "").strip().lower()
+    display_name = (data.get("display_name") or "").strip()
+    password = data.get("password") or ""
+
+    if len(username) < 3:
+        return jsonify({"error": "Username must be at least 3 characters."}), 400
+    if len(password) < 4:
+        return jsonify({"error": "Password must be at least 4 characters."}), 400
+    if not display_name:
+        display_name = username
+
+    token = secrets.token_hex(32)
+    pw_hash = generate_password_hash(password)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO users (username, display_name, password_hash, auth_token, points, reports_filed, reports_verified)
+            VALUES (?, ?, ?, ?, 0, 0, 0)
+        """, (username, display_name[:40], pw_hash, token))
+        conn.commit()
+        user_id = cursor.lastrowid
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify({"error": "That username is already taken. Please log in or choose another."}), 409
+
+    conn.close()
+    return jsonify({
+        "message": "Account created! Starting with 0 points — upload verified hazards to earn points.",
+        "token": token,
+        "user": serialize_user(row)
+    }), 201
+
+@app.route("/api/auth/login", methods=["POST"])
+def login_user():
+    data = request.get_json() or {}
+    username = (data.get("username") or "").strip().lower()
+    password = data.get("password") or ""
+
+    conn = get_db()
+    row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    if not row or not check_password_hash(row["password_hash"], password):
+        conn.close()
+        return jsonify({"error": "Invalid username or password."}), 401
+
+    token = row["auth_token"] or secrets.token_hex(32)
+    conn.execute("UPDATE users SET auth_token = ? WHERE id = ?", (token, row["id"]))
+    conn.commit()
+    updated = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+    conn.close()
+
+    return jsonify({
+        "message": f"Welcome back, {updated['display_name']}!",
+        "token": token,
+        "user": serialize_user(updated)
+    }), 200
+
+@app.route("/api/auth/me", methods=["GET"])
+def get_me():
+    user = get_authenticated_user()
+    if not user:
+        return jsonify({"authenticated": False, "user": None}), 200
+    return jsonify({"authenticated": True, "user": serialize_user(user)}), 200
+
+@app.route("/api/auth/logout", methods=["POST"])
+def logout_user():
+    conn = get_db()
+    user = get_authenticated_user(conn)
+    if user:
+        conn.execute("UPDATE users SET auth_token = NULL WHERE id = ?", (user["id"],))
+        conn.commit()
+    conn.close()
+    return jsonify({"message": "Logged out successfully."}), 200
+
+# ==========================================
+# DIRECT HAZARD REPORT + AI VERIFICATION
+# ==========================================
+
+@app.route("/report", methods=["POST"])
+def submit_verified_report():
+    conn = get_db()
+    user = get_authenticated_user(conn)
+    if not user:
+        conn.close()
+        return jsonify({"error": "Please log in or sign up in the Rewards tab before reporting a hazard."}), 401
+
+    hazard_type = (request.form.get("hazard_type") or "pothole").strip().lower()
+    severity = (request.form.get("severity") or "medium").strip().lower()
+    description = (request.form.get("description") or "").strip()
+    custom_key = (request.form.get("gemini_api_key") or "").strip() or None
+
+    if severity not in ["low", "medium", "high"]:
+        conn.close()
+        return jsonify({"error": "Severity must be low, medium, or high."}), 400
+    if not description:
+        conn.close()
+        return jsonify({"error": "Please enter a brief description of the hazard."}), 400
+
+    try:
+        latitude = float(request.form.get("latitude"))
+        longitude = float(request.form.get("longitude"))
+    except (TypeError, ValueError):
+        conn.close()
+        return jsonify({"error": "Valid GPS latitude and longitude are required."}), 400
+
+    if "image" not in request.files or request.files["image"].filename == "":
+        conn.close()
+        return jsonify({"error": "A live GPS-stamped photograph is required."}), 400
+
+    file = request.files["image"]
+    if not allowed_file(file.filename):
+        conn.close()
+        return jsonify({"error": "Only JPG, JPEG, PNG, and WEBP images are allowed."}), 400
+
+    file_bytes = file.read()
+    if not file_bytes:
+        conn.close()
+        return jsonify({"error": "Uploaded image is empty."}), 400
+
+    image_hash = hashlib.sha256(file_bytes).hexdigest()
+    dup = conn.execute("SELECT id FROM hazards WHERE image_hash = ?", (image_hash,)).fetchone()
+    if dup is not None:
+        conn.close()
+        return jsonify({"error": "This exact photograph has already been submitted."}), 400
+
+    filename = f"{uuid.uuid4().hex}.jpg"
+    filepath = os.path.join(app.config["UPLOAD_FOLDER"], filename)
+    with open(filepath, "wb") as out:
+        out.write(file_bytes)
+
+    ai_result = analyze_hazard_image(
+        filepath=filepath,
+        hazard_type=hazard_type,
+        description=description,
+        override_api_key=custom_key
+    )
+
+    is_verified = bool(ai_result.get("verified"))
+    is_road_hazard = bool(ai_result.get("is_road_hazard", True))
+    ai_confidence = float(ai_result.get("confidence", 0.0))
+    ai_label = str(ai_result.get("hazard_type", hazard_type))
+    ai_analysis = str(ai_result.get("analysis", ""))
+
+    if is_verified and is_road_hazard:
+        status = "verified"
+        points_earned = 50
+    elif not is_road_hazard:
+        status = "rejected"
+        points_earned = 0
+    else:
+        status = "pending"
+        points_earned = 0
+
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO hazards (
+            hazard_type, description, latitude, longitude, severity, status,
+            image_filename, ai_verified, ai_confidence, ai_label, ai_analysis,
+            points_awarded, image_hash, user_id, reporter_name
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        hazard_type, description, latitude, longitude, severity, status,
+        filename, 1 if status == "verified" else 0, ai_confidence, ai_label, ai_analysis,
+        points_earned, image_hash, user["id"], user["display_name"]
+    ))
+
+    # Strictly award points ONLY on the server when AI verifies the upload
+    cursor.execute("""
+        UPDATE users
+        SET points = points + ?,
+            reports_filed = reports_filed + 1,
+            reports_verified = reports_verified + ?
+        WHERE id = ?
+    """, (points_earned, 1 if status == "verified" else 0, user["id"]))
+
+    conn.commit()
+    updated_user = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    conn.close()
+
+    return jsonify({
+        "status": status,
+        "confidence": ai_confidence,
+        "ai_analysis": ai_analysis,
+        "points_earned": points_earned,
+        "user": serialize_user(updated_user)
+    }), 201
+
+@app.route("/api/rewards/redeem", methods=["POST"])
+def redeem_user_coupon():
+    conn = get_db()
+    user = get_authenticated_user(conn)
+    if not user:
+        conn.close()
+        return jsonify({"error": "Please log in to redeem rewards."}), 401
+
+    data = request.get_json() or {}
+    points_cost = int(data.get("points_cost") or 0)
+    if points_cost <= 0:
+        conn.close()
+        return jsonify({"error": "Invalid coupon cost."}), 400
+
+    if int(user["points"] or 0) < points_cost:
+        conn.close()
+        return jsonify({"error": f"Insufficient points! Need {points_cost} PTS (You have {user['points']} PTS)."}), 400
+
+    conn.execute("UPDATE users SET points = points - ? WHERE id = ?", (points_cost, user["id"]))
+    conn.commit()
+    updated_user = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    conn.close()
+
+    return jsonify({
+        "message": "Coupon redeemed successfully!",
+        "user": serialize_user(updated_user)
+    }), 200
+
+# ==========================================
+# EXISTING CORE ROUTES
+# ==========================================
+
 @app.route("/")
 def home():
     accept = request.headers.get("Accept", "")
     if "application/json" in accept and "text/html" not in accept:
         return jsonify({
             "name": "SirenRoute API",
-            "version": "2.3.0",
-            "status": "running",
-            "endpoints": {
-                "hazards": "/hazards",
-                "rewards": "/rewards",
-                "civic_stats": "/civic/stats",
-                "civic_export": "/civic/export",
-                "health": "/health",
-                "frontend": "/"
-            }
+            "version": "2.4.0",
+            "status": "running"
         })
     index_file = os.path.join(FRONTEND_DIR, "index.html")
     if os.path.exists(index_file):
@@ -521,128 +773,10 @@ def get_hazard(hazard_id):
 
     return jsonify({"hazard": format_hazard(row)}), 200
 
-@app.route("/hazards", methods=["POST"])
-def add_hazard():
-    data = request.get_json()
-    if not data:
-        return jsonify({"error": "Hazard report data is required"}), 400
-
-    required_fields = ["hazard_type", "description", "latitude", "longitude", "severity"]
-    for field in required_fields:
-        if field not in data or data[field] is None or str(data[field]).strip() == "":
-            return jsonify({"error": f"Missing required field: {field}"}), 400
-
-    severity = str(data["severity"]).lower()
-    if severity not in ["low", "medium", "high"]:
-        return jsonify({"error": "Severity must be low, medium, or high"}), 400
-
-    try:
-        latitude = float(data["latitude"])
-        longitude = float(data["longitude"])
-    except (ValueError, TypeError):
-        return jsonify({"error": "Latitude and longitude must be numbers"}), 400
-
-    if not (-90.0 <= latitude <= 90.0):
-        return jsonify({"error": "Latitude must be between -90 and 90"}), 400
-
-    if not (-180.0 <= longitude <= 180.0):
-        return jsonify({"error": "Longitude must be between -180 and 180"}), 400
-
-    status = data.get("status", "pending")
-    hazard_type = data.get("hazard_type", "pothole").strip().lower()
-    description = data.get("description", "").strip()
-
-    conn = get_db()
-    cursor = conn.cursor()
-
-    # Geofenced Duplicate Detection: check within 15 meters
-    cursor.execute("SELECT * FROM hazards WHERE status != 'rejected' AND resolved = 0")
-    existing_hazards = cursor.fetchall()
-    for eh in existing_hazards:
-        dist = haversine_distance_meters(latitude, longitude, eh["latitude"], eh["longitude"])
-        if dist <= 15.0 and eh["hazard_type"] == hazard_type:
-            # Merge report by adding an upvote & reinforcement
-            cursor.execute("""
-                UPDATE hazards
-                SET upvotes = upvotes + 1,
-                    status = 'verified'
-                WHERE id = ?
-            """, (eh["id"],))
-            conn.commit()
-            cursor.execute("SELECT * FROM hazards WHERE id = ?", (eh["id"],))
-            merged = format_hazard(cursor.fetchone())
-            conn.close()
-            return jsonify({
-                "message": "Geofenced match found! Upvoted & reinforced existing nearby hazard report.",
-                "id": eh["id"],
-                "hazard": merged,
-                "merged": True
-            }), 200
-
-    cursor.execute("""
-        INSERT INTO hazards (hazard_type, description, latitude, longitude, severity, status, points_awarded)
-        VALUES (?, ?, ?, ?, ?, ?, 50)
-    """, (hazard_type, description, latitude, longitude, severity, status))
-    conn.commit()
-    hazard_id = cursor.lastrowid
-
-    cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
-    new_hazard = format_hazard(cursor.fetchone())
-    conn.close()
-
-    return jsonify({
-        "message": "Hazard report saved successfully! +50 Eco-Points earned.",
-        "id": hazard_id,
-        "hazard": new_hazard,
-        "points_earned": 50,
-        "merged": False
-    }), 201
-
-@app.route("/hazards/<int:hazard_id>", methods=["PUT"])
-def update_hazard(hazard_id):
-    data = request.get_json() or {}
-    updates = []
-    params = []
-
-    if "status" in data:
-        allowed = ["pending", "verified", "rejected"]
-        if data["status"] not in allowed:
-            return jsonify({"error": "Status must be pending, verified, or rejected"}), 400
-        updates.append("status = ?")
-        params.append(data["status"])
-
-    if "severity" in data:
-        if data["severity"] not in ["low", "medium", "high"]:
-            return jsonify({"error": "Severity must be low, medium, or high"}), 400
-        updates.append("severity = ?")
-        params.append(data["severity"])
-
-    if "resolved" in data:
-        updates.append("resolved = ?")
-        params.append(1 if data["resolved"] else 0)
-
-    if not updates:
-        return jsonify({"error": "No valid fields to update"}), 400
-
-    params.append(hazard_id)
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(f"UPDATE hazards SET {', '.join(updates)} WHERE id = ?", tuple(params))
-
-    if cursor.rowcount == 0:
-        conn.close()
-        return jsonify({"error": "Hazard not found"}), 404
-
-    conn.commit()
-    cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
-    updated = format_hazard(cursor.fetchone())
-    conn.close()
-
-    return jsonify({"message": "Hazard updated successfully", "hazard": updated}), 200
-
+@app.route("/hazards/<int:hazard_id>/upvote", methods=["POST"])
 @app.route("/hazards/<int:hazard_id>/vote", methods=["POST"])
 def vote_hazard(hazard_id):
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     vote_type = data.get("vote", "up").lower()
 
     conn = get_db()
@@ -660,7 +794,6 @@ def vote_hazard(hazard_id):
         conn.close()
         return jsonify({"error": "Hazard not found"}), 404
 
-    # Auto-adjust verification if net votes >= 3
     cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
     row = cursor.fetchone()
     if (row["upvotes"] - row["downvotes"]) >= 3 and row["status"] != "verified":
@@ -715,110 +848,6 @@ def delete_hazard(hazard_id):
 
     return jsonify({"message": f"Hazard {hazard_id} deleted successfully"}), 200
 
-@app.route("/hazards/<int:hazard_id>/image", methods=["POST"])
-def upload_hazard_image(hazard_id):
-    """
-    Accepts ONLY a photograph captured live through the in-app GPS camera.
-    The browser sends the stamped JPEG together with capture_source, latitude, longitude,
-    accuracy, captured_at and place_name. Everything is validated before anything is saved.
-    """
-    if "image" not in request.files:
-        return jsonify({"error": "No image file provided in request"}), 400
-
-    file = request.files["image"]
-    if file.filename == "":
-        return jsonify({"error": "No file selected"}), 400
-
-    if not allowed_file(file.filename):
-        return jsonify({"error": "Only JPG, JPEG, PNG, and WEBP images are allowed"}), 400
-
-    file_bytes = file.read()
-    file.seek(0)
-    if not file_bytes:
-        return jsonify({"error": "Uploaded image is empty"}), 400
-
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
-    hazard_row = cursor.fetchone()
-
-    if hazard_row is None:
-        conn.close()
-        return jsonify({"error": "Hazard not found"}), 404
-
-    # ---- Live GPS camera validation ----
-    error_message, capture = validate_live_capture(request.form, file_bytes, hazard_row)
-    if error_message:
-        conn.close()
-        return jsonify({"error": error_message}), 400
-
-    # Reject the exact same photograph being submitted again
-    image_hash = hashlib.sha256(file_bytes).hexdigest()
-    cursor.execute("SELECT id FROM hazards WHERE image_hash = ?", (image_hash,))
-    if cursor.fetchone() is not None:
-        conn.close()
-        return jsonify({"error": "This photograph has already been submitted."}), 400
-
-    # This report matched an existing hazard that already has photo evidence:
-    # keep the original evidence and treat this as a confirmation.
-    if hazard_row["image_filename"]:
-        conn.close()
-        return jsonify({
-            "message": "Live photograph verified. Your report confirmed an existing hazard that already has photo evidence.",
-            "hazard": format_hazard(hazard_row),
-            "merged": True
-        }), 200
-
-    filename = f"{uuid.uuid4().hex}.jpg"
-    filepath = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-    with open(filepath, "wb") as out:
-        out.write(file_bytes)
-
-    ai_result = analyze_hazard_image(
-        filepath=filepath,
-        hazard_type=hazard_row["hazard_type"],
-        description=hazard_row["description"]
-    )
-
-    ai_verified = 1 if ai_result.get("verified") else 0
-    ai_confidence = float(ai_result.get("confidence", 0.0))
-    ai_label = str(ai_result.get("hazard_type", hazard_row["hazard_type"]))
-    ai_analysis = str(ai_result.get("analysis", ""))
-    new_status = "verified" if ai_verified else hazard_row["status"]
-
-    cursor.execute("""
-        UPDATE hazards
-        SET image_filename = ?,
-            status = ?,
-            ai_verified = ?,
-            ai_confidence = ?,
-            ai_label = ?,
-            ai_analysis = ?,
-            capture_source = ?,
-            captured_at = ?,
-            capture_accuracy = ?,
-            place_name = ?,
-            image_hash = ?
-        WHERE id = ?
-    """, (
-        filename, new_status, ai_verified, ai_confidence, ai_label, ai_analysis,
-        "live_camera", capture["captured_at"], capture["accuracy"], capture["place_name"], image_hash,
-        hazard_id
-    ))
-    conn.commit()
-
-    cursor.execute("SELECT * FROM hazards WHERE id = ?", (hazard_id,))
-    updated_hazard = format_hazard(cursor.fetchone())
-    conn.close()
-
-    return jsonify({
-        "message": "Live photograph verified, uploaded and analyzed by AI successfully",
-        "hazard": updated_hazard,
-        "ai_result": ai_result,
-        "capture": capture
-    }), 201
-
-# REWARDS & COUPONS ENDPOINTS
 @app.route("/rewards", methods=["GET"])
 def get_rewards():
     conn = get_db()
@@ -830,28 +859,6 @@ def get_rewards():
     rewards = [dict(r) for r in rows]
     return jsonify({"rewards": rewards}), 200
 
-@app.route("/rewards/<int:reward_id>/redeem", methods=["POST"])
-def redeem_reward(reward_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM rewards WHERE id = ?", (reward_id,))
-    reward = cursor.fetchone()
-
-    if not reward:
-        conn.close()
-        return jsonify({"error": "Reward coupon not found"}), 404
-
-    cursor.execute("UPDATE rewards SET is_redeemed = 1 WHERE id = ?", (reward_id,))
-    conn.commit()
-    conn.close()
-
-    return jsonify({
-        "message": "Reward redeemed successfully!",
-        "reward": dict(reward),
-        "discount_code": reward["discount_code"]
-    }), 200
-
-# CIVIC MUNICIPAL DASHBOARD & EXPORT APIS
 @app.route("/civic/stats", methods=["GET"])
 def get_civic_stats():
     conn = get_db()
@@ -870,9 +877,9 @@ def get_civic_stats():
     resolved_count = cursor.fetchone()[0]
 
     cursor.execute("""
-        SELECT hazard_type, COUNT(*) as count 
-        FROM hazards 
-        GROUP BY hazard_type 
+        SELECT hazard_type, COUNT(*) as count
+        FROM hazards
+        GROUP BY hazard_type
         ORDER BY count DESC
     """)
     type_breakdown = {r["hazard_type"]: r["count"] for r in cursor.fetchall()}
@@ -905,12 +912,11 @@ def export_civic_geojson():
         import io
         output = io.StringIO()
         writer = csv.writer(output)
-        writer.writerow(["id", "hazard_type", "severity", "status", "latitude", "longitude", "description", "ai_verified", "ai_confidence", "upvotes", "resolved", "created_at", "captured_at", "place_name"])
+        writer.writerow(["id", "hazard_type", "severity", "status", "latitude", "longitude", "description", "ai_verified", "ai_confidence", "upvotes", "resolved", "created_at", "reporter_name"])
         for h in hazards:
-            writer.writerow([h["id"], h["hazard_type"], h["severity"], h["status"], h["latitude"], h["longitude"], h["description"], h["ai_verified"], h["ai_confidence"], h["upvotes"], h["resolved"], h["created_at"], h.get("captured_at"), h.get("place_name")])
+            writer.writerow([h["id"], h["hazard_type"], h["severity"], h["status"], h["latitude"], h["longitude"], h["description"], h["ai_verified"], h["ai_confidence"], h["upvotes"], h["resolved"], h["created_at"], h.get("reporter_name")])
         return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment;filename=sirenroute_hazards.csv"})
 
-    # Default GeoJSON
     features = []
     for h in hazards:
         features.append({
@@ -930,12 +936,11 @@ def export_civic_geojson():
                 "upvotes": h["upvotes"],
                 "resolved": bool(h["resolved"]),
                 "created_at": h["created_at"],
-                "captured_at": h.get("captured_at"),
-                "place_name": h.get("place_name")
+                "reporter_name": h.get("reporter_name")
             }
         })
 
-    geojson_doc = {
+    return jsonify({
         "type": "FeatureCollection",
         "metadata": {
             "title": "SirenRoute Municipal Hazard GIS Export",
@@ -943,9 +948,7 @@ def export_civic_geojson():
             "count": len(features)
         },
         "features": features
-    }
-
-    return jsonify(geojson_doc), 200
+    }), 200
 
 @app.route("/demo/reset", methods=["POST"])
 def reset_demo_data():
@@ -954,16 +957,16 @@ def reset_demo_data():
     cursor.execute("DELETE FROM hazards")
 
     sample_hazards = [
-        ("pothole", "Deep crater pothole in the right lane near Trinity Circle. Causing heavy suspension damage to two-wheelers.", 12.9733, 77.6200, "high", "verified", 1, 0.94, "pothole", "Deep asphalt depression with exposed aggregate confirmed.", 4, 0, 0, 50),
-        ("flooding", "Severe waterlogging under the railway underpass after heavy monsoon rain. Water depth approx 1.5 ft.", 12.9650, 77.6000, "high", "verified", 1, 0.92, "flooding", "Standing water across both lanes confirmed.", 7, 0, 0, 50),
-        ("accident", "Minor two-wheeler collision causing bottleneck on the left shoulder.", 12.9800, 77.5850, "medium", "verified", 1, 0.82, "accident", "Disabled vehicle on road shoulder confirmed.", 2, 0, 0, 50),
-        ("debris", "Large fallen tree bough obstructing the inbound bike lane.", 12.9780, 77.6100, "medium", "verified", 1, 0.89, "debris", "Tree limb blocking 40% of lane.", 3, 0, 0, 50),
-        ("closure", "Emergency flyover resurfacing work underway. Left 2 lanes completely blocked.", 12.9550, 77.6400, "high", "verified", 1, 0.96, "closure", "Barricades and heavy machinery occupying roadway confirmed.", 5, 0, 0, 50)
+        ("pothole", "Deep crater pothole in the right lane near Trinity Circle. Causing heavy suspension damage to two-wheelers.", 12.9733, 77.6200, "high", "verified", 1, 0.94, "pothole", "Deep asphalt depression with exposed aggregate confirmed.", 4, 0, 0, 50, "Civic Demo"),
+        ("flooding", "Severe waterlogging under the railway underpass after heavy monsoon rain. Water depth approx 1.5 ft.", 12.9650, 77.6000, "high", "verified", 1, 0.92, "flooding", "Standing water across both lanes confirmed.", 7, 0, 0, 50, "Civic Demo"),
+        ("accident", "Minor two-wheeler collision causing bottleneck on the left shoulder.", 12.9800, 77.5850, "medium", "verified", 1, 0.82, "accident", "Disabled vehicle on road shoulder confirmed.", 2, 0, 0, 50, "Civic Demo"),
+        ("debris", "Large fallen tree bough obstructing the inbound bike lane.", 12.9780, 77.6100, "medium", "verified", 1, 0.89, "debris", "Tree limb blocking 40% of lane.", 3, 0, 0, 50, "Civic Demo"),
+        ("closure", "Emergency flyover resurfacing work underway. Left 2 lanes completely blocked.", 12.9550, 77.6400, "high", "verified", 1, 0.96, "closure", "Barricades and heavy machinery occupying roadway confirmed.", 5, 0, 0, 50, "Civic Demo")
     ]
 
     cursor.executemany("""
-        INSERT INTO hazards (hazard_type, description, latitude, longitude, severity, status, ai_verified, ai_confidence, ai_label, ai_analysis, upvotes, downvotes, resolved, points_awarded)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO hazards (hazard_type, description, latitude, longitude, severity, status, ai_verified, ai_confidence, ai_label, ai_analysis, upvotes, downvotes, resolved, points_awarded, reporter_name)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, sample_hazards)
     conn.commit()
     conn.close()
@@ -1041,7 +1044,6 @@ def serve_frontend_js(path):
     return send_from_directory(os.path.join(FRONTEND_DIR, "js"), path)
 
 def seed_demo_if_empty():
-    """On a fresh or wiped database (e.g. free hosting restarts), load the sample hazards."""
     conn = get_db()
     count = conn.execute("SELECT COUNT(*) FROM hazards").fetchone()[0]
     conn.close()

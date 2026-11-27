@@ -583,6 +583,13 @@ const ReportsModule = (() => {
     async function handleReportSubmit(e) {
         e.preventDefault();
 
+        const token = AppModule.getAuthToken();
+        if (!token) {
+            AppModule.showToast('Please log in or create an account in the Rewards tab first.', 'error');
+            AppModule.switchTab('rewardsTab');
+            return;
+        }
+
         const hazardType = document.getElementById('hazardType').value;
         const severityInput = document.querySelector('input[name="severity"]:checked');
         const severity = severityInput ? severityInput.value : 'medium';
@@ -624,11 +631,17 @@ const ReportsModule = (() => {
 
             const response = await fetch(`${API_BASE}/report`, {
                 method: 'POST',
+                headers: { 'Authorization': `Bearer ${token}` },
                 body: formData
             });
 
             const result = await response.json();
             if (!response.ok) throw new Error(result.error || 'Submission failed');
+
+            // Sync user profile & points directly from the server
+            if (result.user) {
+                AppModule.setCurrentUser(result.user);
+            }
 
             const isVerified = result.status === 'verified';
             const badgeColor = isVerified ? '#10b981' : (result.status === 'rejected' ? '#ef4444' : '#f59e0b');
@@ -642,17 +655,12 @@ const ReportsModule = (() => {
             `;
 
             if (isVerified) {
-                AppModule.addPoints(50);
-                AppModule.recordHazardUpload(true);
-                AppModule.showToast('Hazard verified by Gemini AI! +50 Safety Points earned!', 'success');
+                AppModule.showToast(`Hazard verified by Gemini AI! +${result.points_earned || 50} Safety Points earned!`, 'success');
                 RoutesModule.playRadioAlert('New hazard verified and added to safety network.');
             } else if (result.status === 'rejected') {
-                AppModule.recordHazardUpload(false);
-                AppModule.showToast('Report flagged as spam/invalid by Gemini AI Vision.', 'error');
+                AppModule.showToast('Report flagged as invalid by Gemini AI Vision (0 points awarded).', 'error');
             } else {
-                AppModule.addPoints(15);
-                AppModule.recordHazardUpload(false);
-                AppModule.showToast('Report submitted! +15 Points earned.', 'info');
+                AppModule.showToast('Report submitted for review (0 points until verified).', 'info');
             }
 
             document.getElementById('hazardDescription').value = '';
@@ -707,6 +715,7 @@ const ReportsModule = (() => {
             const sevClass = h.severity || 'medium';
             const resolvedStyle = h.resolved ? 'opacity: 0.6; border-style: dashed;' : '';
             const resolvedBadge = h.resolved ? '<span class="badge verified">REPAIRED</span>' : '';
+            const reporterLabel = h.reporter_name ? ` • by ${escapeHtml(h.reporter_name)}` : '';
 
             return `
                 <div class="hazard-card" style="${resolvedStyle}">
@@ -721,7 +730,7 @@ const ReportsModule = (() => {
                     <div class="hazard-desc">${escapeHtml(h.description)}</div>
                     ${h.image_url ? `<img src="${h.image_url}" class="hazard-thumbnail" alt="Evidence" loading="lazy">` : ''}
                     <div class="hazard-card-footer">
-                        <span>${h.latitude.toFixed(4)}, ${h.longitude.toFixed(4)}</span>
+                        <span>${h.latitude.toFixed(4)}, ${h.longitude.toFixed(4)}${reporterLabel}</span>
                         <div class="hazard-actions">
                             <button class="btn-card-action" onclick="MapModule.flyTo(${h.latitude}, ${h.longitude}, 16)" title="Zoom to location">
                                 <i class="fa-solid fa-location-crosshairs"></i>
@@ -810,33 +819,51 @@ const ReportsModule = (() => {
         `).join('');
     }
 
-    function redeemCoupon(couponId) {
+    async function redeemCoupon(couponId) {
         const coupon = couponsCatalog.find(c => c.id === couponId);
         if (!coupon) return;
 
-        const currentPoints = AppModule.getPoints();
-        if (currentPoints < coupon.pointsCost) {
-            AppModule.showToast(`Insufficient points! Need ${coupon.pointsCost} PTS (You have ${currentPoints} PTS)`, 'error');
+        const token = AppModule.getAuthToken();
+        if (!token) {
+            AppModule.showToast('Please log in to redeem partner coupons.', 'error');
             return;
         }
 
-        AppModule.deductPoints(coupon.pointsCost);
+        try {
+            const res = await fetch(`${API_BASE}/api/rewards/redeem`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${token}`
+                },
+                body: JSON.stringify({ points_cost: coupon.pointsCost })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.error || 'Could not redeem coupon');
+            }
 
-        document.getElementById('modalCouponTitle').textContent = coupon.title;
-        document.getElementById('modalCouponPartner').textContent = `Partner: ${coupon.partner}`;
-        document.getElementById('modalCouponDesc').textContent = coupon.description;
-        document.getElementById('modalDiscountCode').textContent = coupon.code;
-        document.getElementById('couponModal').style.display = 'flex';
+            if (data.user) {
+                AppModule.setCurrentUser(data.user);
+            }
 
-        AppModule.showToast(`Redeemed ${coupon.title}!`, 'success');
+            document.getElementById('modalCouponTitle').textContent = coupon.title;
+            document.getElementById('modalCouponPartner').textContent = `Partner: ${coupon.partner}`;
+            document.getElementById('modalCouponDesc').textContent = coupon.description;
+            document.getElementById('modalDiscountCode').textContent = coupon.code;
+            document.getElementById('couponModal').style.display = 'flex';
+
+            AppModule.showToast(`Redeemed ${coupon.title}!`, 'success');
+        } catch (err) {
+            AppModule.showToast(err.message, 'error');
+        }
     }
 
     async function upvoteHazard(id) {
         try {
             const res = await fetch(`${API_BASE}/hazards/${id}/upvote`, { method: 'POST' });
             if (res.ok) {
-                AppModule.addPoints(5);
-                AppModule.showToast('Upvoted report (+5 PTS)', 'success');
+                AppModule.showToast('Confirmed hazard report', 'success');
                 loadHazards();
             }
         } catch (err) {
@@ -848,8 +875,7 @@ const ReportsModule = (() => {
         try {
             const res = await fetch(`${API_BASE}/hazards/${id}/resolve`, { method: 'POST' });
             if (res.ok) {
-                AppModule.addPoints(15);
-                AppModule.showToast('Hazard marked as repaired (+15 PTS)', 'success');
+                AppModule.showToast('Hazard marked as repaired', 'success');
                 loadHazards();
             }
         } catch (err) {
