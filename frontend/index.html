@@ -625,10 +625,11 @@
                     </div>
 
                     <div class="settings-form">
-                        <div class="settings-card diagnostics-card">
+                        <!-- ADMIN-ONLY: Service Health & Diagnostics -->
+                        <div class="settings-card diagnostics-card admin-only-setting" style="display: none;">
                             <div class="diagnostics-header">
                                 <div>
-                                    <h3><i class="fa-solid fa-heart-pulse"></i> Service Health &amp; Diagnostics</h3>
+                                    <h3><i class="fa-solid fa-heart-pulse"></i> Service Health &amp; Diagnostics <span class="badge verified">ADMIN</span></h3>
                                     <p class="settings-sub">Real-time status of backend microservices, vision models, and database.</p>
                                 </div>
                                 <button type="button" class="btn btn-secondary btn-sm" id="runDiagnosticsBtn">
@@ -734,8 +735,9 @@
                             </select>
                         </div>
 
-                        <div class="settings-card">
-                            <h3><i class="fa-solid fa-key"></i> Google Gemini API Key</h3>
+                        <!-- ADMIN-ONLY: Google Gemini API Key -->
+                        <div class="settings-card admin-only-setting" style="display: none;">
+                            <h3><i class="fa-solid fa-key"></i> Google Gemini API Key <span class="badge verified">ADMIN</span></h3>
                             <p class="settings-sub">Optional override key for live vision verification.</p>
                             <div class="input-with-action" style="margin-top: 8px;">
                                 <input type="password" id="settingGeminiKey" placeholder="AIzaSy...">
@@ -743,8 +745,9 @@
                             </div>
                         </div>
 
-                        <div class="settings-card danger-zone">
-                            <h3><i class="fa-solid fa-rotate-left"></i> Demo Data Controls</h3>
+                        <!-- ADMIN-ONLY: Demo Data Controls -->
+                        <div class="settings-card danger-zone admin-only-setting" style="display: none;">
+                            <h3><i class="fa-solid fa-rotate-left"></i> Demo Data Controls <span class="badge verified">ADMIN</span></h3>
                             <p class="settings-sub">Reset hazards to the official Bangalore Pothole &amp; Flood Corridor demo.</p>
                             <button type="button" id="resetDemoBtn" class="btn btn-secondary btn-sm" style="margin-top: 8px;">
                                 <i class="fa-solid fa-arrows-rotate"></i> Reload Demo Scenario
@@ -801,7 +804,7 @@
                         <div class="nav-hud-actions">
                             <button type="button" class="btn-nav-action btn-sim-toggle" id="toggleDriveSimBtn">
                                 <i class="fa-solid fa-play" id="simPlayPauseIcon"></i>
-                                <span id="simPlayPauseText">Drive</span>
+                                <span id="simPlayPauseText">Demo</span>
                             </button>
                             <button type="button" class="btn-nav-action btn-exit-nav" id="exitNavBtn">
                                 <i class="fa-solid fa-xmark"></i> End

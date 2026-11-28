@@ -1,7 +1,7 @@
 /**
  * SirenRoute Main Application Coordinator
  * Handles cinematic intro with spoken welcome voice, mandatory full-screen login gate,
- * server-synced user profile & points, on-demand map visibility, and settings.
+ * server-synced user profile & points, admin-only settings visibility, on-demand map, and settings.
  */
 const AppModule = (() => {
     const API_BASE = window.location.origin.startsWith('http')
@@ -20,12 +20,10 @@ const AppModule = (() => {
     let alertDistance = parseInt(localStorage.getItem('sirenroute_alert_distance') || '150', 10);
 
     function init() {
-        // Clear any old local-only points
         localStorage.removeItem('sirenroute_points');
         localStorage.removeItem('sirenroute_my_reports');
         localStorage.removeItem('sirenroute_my_verified');
 
-        // Preload browser speech voices
         if ('speechSynthesis' in window) {
             window.speechSynthesis.getVoices();
         }
@@ -262,6 +260,7 @@ const AppModule = (() => {
         authToken = null;
         currentUser = null;
         localStorage.removeItem('sirenroute_auth_token');
+        updateAdminSettingsVisibility(false);
         if (typeof RoutesModule !== 'undefined' && RoutesModule.stopLiveNavigation) {
             RoutesModule.stopLiveNavigation(true);
         }
@@ -274,8 +273,20 @@ const AppModule = (() => {
         renderAuthUI();
     }
 
+    function updateAdminSettingsVisibility(isAdmin) {
+        document.querySelectorAll('.admin-only-setting').forEach(el => {
+            el.style.display = isAdmin ? 'block' : 'none';
+        });
+    }
+
     function renderAuthUI() {
-        if (!currentUser) return;
+        if (!currentUser) {
+            updateAdminSettingsVisibility(false);
+            return;
+        }
+
+        const isAdmin = Boolean(currentUser.is_admin);
+        updateAdminSettingsVisibility(isAdmin);
 
         const pts = Number(currentUser.points || 0);
         const reportsFiled = Number(currentUser.reports_filed || 0);
@@ -287,7 +298,7 @@ const AppModule = (() => {
         const profilePoints = document.getElementById('profilePointsVal');
 
         if (nameEl) nameEl.textContent = currentUser.display_name || currentUser.username;
-        if (adminBadge) adminBadge.style.display = currentUser.is_admin ? 'inline-block' : 'none';
+        if (adminBadge) adminBadge.style.display = isAdmin ? 'inline-block' : 'none';
         if (navPoints) navPoints.textContent = pts;
         if (profilePoints) profilePoints.textContent = pts;
 
@@ -519,13 +530,16 @@ const AppModule = (() => {
             resetDemoBtn.addEventListener('click', async () => {
                 if (!confirm('Reload pitch demo scenario?')) return;
                 try {
-                    const res = await fetch(`${API_BASE}/demo/reset`, { method: 'POST' });
-                    if (res.ok) {
-                        showToast('Demo scenario reloaded!', 'success');
-                        ReportsModule.loadHazards();
-                    }
-                } catch {
-                    showToast('Could not reset demo data', 'error');
+                    const res = await fetch(`${API_BASE}/demo/reset`, {
+                        method: 'POST',
+                        headers: authToken ? { 'Authorization': `Bearer ${authToken}` } : {}
+                    });
+                    const data = await res.json();
+                    if (!res.ok) throw new Error(data.error || 'Only admins can reset demo data.');
+                    showToast('Demo scenario reloaded!', 'success');
+                    ReportsModule.loadHazards();
+                } catch (err) {
+                    showToast(err.message || 'Could not reset demo data', 'error');
                 }
             });
         }

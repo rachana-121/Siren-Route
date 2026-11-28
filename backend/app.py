@@ -38,8 +38,8 @@ DB_PATH = os.path.join(DATA_DIR, "sirenroute.db")
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 MAX_CONTENT_LENGTH = 10 * 1024 * 1024
 
-# Single main admin account allowed to manage/delete all hazards
-ADMIN_USERNAME = "rachana"
+# Designated admin accounts allowed to manage all hazards and admin settings
+ADMIN_USERNAMES = {"rachana", "prathi@gmail.com"}
 
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
@@ -85,7 +85,7 @@ def get_authenticated_user(conn=None):
 def is_admin_user(user_row):
     if not user_row:
         return False
-    return (user_row["username"] or "").strip().lower() == ADMIN_USERNAME
+    return (user_row["username"] or "").strip().lower() in ADMIN_USERNAMES
 
 def serialize_user(row):
     return {
@@ -183,15 +183,18 @@ def init_db():
             except Exception as e:
                 print(f"DB migration note for {col_name}: {e}")
 
-    # Always ensure the main admin account (rachana / rachana) exists
-    existing_admin = cursor.execute(
-        "SELECT id FROM users WHERE username = ?", (ADMIN_USERNAME,)
-    ).fetchone()
-    if not existing_admin:
-        cursor.execute("""
-            INSERT INTO users (username, display_name, password_hash, points, reports_filed, reports_verified)
-            VALUES (?, ?, ?, 0, 0, 0)
-        """, (ADMIN_USERNAME, "rachana", generate_password_hash("rachana")))
+    # Pre-seed both admin accounts if they do not exist yet
+    default_admins = [
+        ("rachana", "rachana", "rachana"),
+        ("prathi@gmail.com", "Prathi", "prathi@2007")
+    ]
+    for uname, dname, pwd in default_admins:
+        existing = cursor.execute("SELECT id FROM users WHERE username = ?", (uname,)).fetchone()
+        if not existing:
+            cursor.execute("""
+                INSERT INTO users (username, display_name, password_hash, points, reports_filed, reports_verified)
+                VALUES (?, ?, ?, 0, 0, 0)
+            """, (uname, dname, generate_password_hash(pwd)))
 
     cursor.execute("SELECT COUNT(*) FROM rewards")
     if cursor.fetchone()[0] == 0:
@@ -316,6 +319,27 @@ def format_hazard(row):
         d["hours_old"] = 0
         d["is_stale"] = False
     return d
+
+def seed_demo_hazards_internal():
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM hazards")
+
+    sample_hazards = [
+        ("pothole", "Deep crater pothole in the right lane near Trinity Circle. Causing heavy suspension damage to two-wheelers.", 12.9733, 77.6200, "high", "verified", 1, 0.94, "pothole", "Deep asphalt depression with exposed aggregate confirmed.", 4, 0, 0, 50, "Civic Demo"),
+        ("flooding", "Severe waterlogging under the railway underpass after heavy monsoon rain. Water depth approx 1.5 ft.", 12.9650, 77.6000, "high", "verified", 1, 0.92, "flooding", "Standing water across both lanes confirmed.", 7, 0, 0, 50, "Civic Demo"),
+        ("accident", "Minor two-wheeler collision causing bottleneck on the left shoulder.", 12.9800, 77.5850, "medium", "verified", 1, 0.82, "accident", "Disabled vehicle on road shoulder confirmed.", 2, 0, 0, 50, "Civic Demo"),
+        ("debris", "Large fallen tree bough obstructing the inbound bike lane.", 12.9780, 77.6100, "medium", "verified", 1, 0.89, "debris", "Tree limb blocking 40% of lane.", 3, 0, 0, 50, "Civic Demo"),
+        ("closure", "Emergency flyover resurfacing work underway. Left 2 lanes completely blocked.", 12.9550, 77.6400, "high", "verified", 1, 0.96, "closure", "Barricades and heavy machinery occupying roadway confirmed.", 5, 0, 0, 50, "Civic Demo")
+    ]
+
+    cursor.executemany("""
+        INSERT INTO hazards (hazard_type, description, latitude, longitude, severity, status, ai_verified, ai_confidence, ai_label, ai_analysis, upvotes, downvotes, resolved, points_awarded, reporter_name)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, sample_hazards)
+    conn.commit()
+    conn.close()
+    return len(sample_hazards)
 
 @app.errorhandler(413)
 def file_too_large(_err):
@@ -553,7 +577,7 @@ def redeem_user_coupon():
 def home():
     accept = request.headers.get("Accept", "")
     if "application/json" in accept and "text/html" not in accept:
-        return jsonify({"name": "SirenRoute API", "version": "2.6.0", "status": "running"})
+        return jsonify({"name": "SirenRoute API", "version": "2.7.0", "status": "running"})
     index_file = os.path.join(FRONTEND_DIR, "index.html")
     if os.path.exists(index_file):
         return send_file(index_file)
@@ -579,7 +603,7 @@ def locate_me():
     geo_data = None
     try:
         url = "https://ipwho.is/" if client_ip in ("127.0.0.1", "localhost", "::1", None) else f"https://ipwho.is/{client_ip}"
-        req = urllib.request.Request(url, headers={"User-Agent": "SirenRoute/2.6"})
+        req = urllib.request.Request(url, headers={"User-Agent": "SirenRoute/2.7"})
         with urllib.request.urlopen(req, timeout=3.5) as r:
             data = json.loads(r.read().decode())
             if data.get("success") and data.get("latitude") and data.get("longitude"):
@@ -706,7 +730,6 @@ def delete_hazard(hazard_id):
         conn.close()
         return jsonify({"error": "Hazard not found"}), 404
 
-    # Only main admin (rachana) or the user who uploaded it can delete
     if not is_admin_user(user) and row["user_id"] != user["id"]:
         conn.close()
         return jsonify({"error": "Not allowed to delete"}), 403
@@ -786,25 +809,11 @@ def export_civic_geojson():
 
 @app.route("/demo/reset", methods=["POST"])
 def reset_demo_data():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM hazards")
-
-    sample_hazards = [
-        ("pothole", "Deep crater pothole in the right lane near Trinity Circle. Causing heavy suspension damage to two-wheelers.", 12.9733, 77.6200, "high", "verified", 1, 0.94, "pothole", "Deep asphalt depression with exposed aggregate confirmed.", 4, 0, 0, 50, "Civic Demo"),
-        ("flooding", "Severe waterlogging under the railway underpass after heavy monsoon rain. Water depth approx 1.5 ft.", 12.9650, 77.6000, "high", "verified", 1, 0.92, "flooding", "Standing water across both lanes confirmed.", 7, 0, 0, 50, "Civic Demo"),
-        ("accident", "Minor two-wheeler collision causing bottleneck on the left shoulder.", 12.9800, 77.5850, "medium", "verified", 1, 0.82, "accident", "Disabled vehicle on road shoulder confirmed.", 2, 0, 0, 50, "Civic Demo"),
-        ("debris", "Large fallen tree bough obstructing the inbound bike lane.", 12.9780, 77.6100, "medium", "verified", 1, 0.89, "debris", "Tree limb blocking 40% of lane.", 3, 0, 0, 50, "Civic Demo"),
-        ("closure", "Emergency flyover resurfacing work underway. Left 2 lanes completely blocked.", 12.9550, 77.6400, "high", "verified", 1, 0.96, "closure", "Barricades and heavy machinery occupying roadway confirmed.", 5, 0, 0, 50, "Civic Demo")
-    ]
-
-    cursor.executemany("""
-        INSERT INTO hazards (hazard_type, description, latitude, longitude, severity, status, ai_verified, ai_confidence, ai_label, ai_analysis, upvotes, downvotes, resolved, points_awarded, reporter_name)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, sample_hazards)
-    conn.commit()
-    conn.close()
-    return jsonify({"message": "Demo data reset successfully", "count": len(sample_hazards)}), 200
+    user = get_authenticated_user()
+    if not is_admin_user(user):
+        return jsonify({"error": "Only admins can reset demo data."}), 403
+    count = seed_demo_hazards_internal()
+    return jsonify({"message": "Demo data reset successfully", "count": count}), 200
 
 @app.route("/uploads/<path:filename>")
 def serve_upload(filename):
@@ -876,8 +885,7 @@ def seed_demo_if_empty():
     count = conn.execute("SELECT COUNT(*) FROM hazards").fetchone()[0]
     conn.close()
     if count == 0:
-        with app.test_client() as client:
-            client.post("/demo/reset")
+        seed_demo_hazards_internal()
 
 seed_demo_if_empty()
 
